@@ -1,7 +1,6 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
 const dgram = require('node:dgram');
 const { once } = require('node:events');
 const net = require('node:net');
@@ -9,21 +8,18 @@ const { test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const { stun, IceServer } = require('../metaice.js');
-const { closeUdp, closeServer } = require('./turn-helpers.js');
+const { closeSocket } = require('../lib/sockets.js');
+const helpers = require('./turn-helpers.js');
+
+const { createLogger, packet, bindUdp, exchangeUdp } = helpers;
 
 const TIMEOUT_MS = 2000;
 const IPV6_CODES = ['EAFNOSUPPORT', 'EADDRNOTAVAIL', 'EPROTONOSUPPORT'];
 
 const createUdp = (t, type = 'udp4') => {
   const socket = dgram.createSocket({ type, ipv6Only: type === 'udp6' });
-  t.after(() => closeUdp(socket));
+  t.after(() => closeSocket(socket));
   return socket;
-};
-
-const bindUdp = async (socket, port = 0, address = '127.0.0.1') => {
-  const ready = once(socket, 'listening');
-  socket.bind(port, address);
-  await ready;
 };
 
 const supportsIpv6 = async (t) => {
@@ -35,41 +31,12 @@ const supportsIpv6 = async (t) => {
     if (IPV6_CODES.includes(error.code)) return false;
     throw error;
   } finally {
-    await closeUdp(socket);
+    await closeSocket(socket);
   }
 };
 
-const request = (attributes = [], kind = 'request') => {
-  const type = stun.typeOf(stun.METHODS.binding, kind);
-  const transactionId = crypto.randomBytes(12);
-  return stun.encode({ type, transactionId, attributes, fingerprint: true });
-};
-
-const exchangeUdp = (socket, port, packet, address = '127.0.0.1') =>
-  new Promise((resolve, reject) => {
-    let cleanup = null;
-    const onMessage = (buffer) => {
-      cleanup();
-      resolve(buffer);
-    };
-    const onError = (error) => {
-      cleanup();
-      reject(error);
-    };
-    const timer = setTimeout(() => {
-      onError(new Error('No STUN reply'));
-    }, TIMEOUT_MS);
-    cleanup = () => {
-      clearTimeout(timer);
-      socket.off('message', onMessage);
-      socket.off('error', onError);
-    };
-    socket.once('message', onMessage);
-    socket.once('error', onError);
-    socket.send(packet, port, address, (error) => {
-      if (error) onError(error);
-    });
-  });
+const request = (attributes = [], kind = 'request') =>
+  packet('binding', attributes, null, { kind });
 
 const checkResponse = (buffer, packet, local, software = 'metaice') => {
   const message = stun.decode(buffer);
@@ -235,7 +202,9 @@ test('STUN Binding server', { timeout: 30000 }, async (t) => {
     const socket = createUdp(t, 'udp6');
     await bindUdp(socket, 0, '::1');
     const packet = request();
-    const buffer = await exchangeUdp(socket, server.ports.udp, packet, '::1');
+    const buffer = await exchangeUdp(socket, server.ports.udp, packet, {
+      address: '::1',
+    });
     checkResponse(buffer, packet, socket.address());
   });
 
@@ -406,19 +375,13 @@ test('STUN Binding server', { timeout: 30000 }, async (t) => {
     'fixed and automatic ports handle a TCP bind conflict',
     async (t) => {
       const occupied = net.createServer();
-      t.after(() => closeServer(occupied));
+      t.after(() => closeSocket(occupied));
       const ready = once(occupied, 'listening');
       occupied.listen({ port: 0, host: '0.0.0.0' });
       await ready;
       const port = occupied.address().port;
       const warnings = [];
-      const logger = {
-        log: () => {},
-        info: () => {},
-        warn: (line) => warnings.push(line),
-        debug: () => {},
-        error: () => {},
-      };
+      const logger = createLogger(warnings);
       const server = createServer(t, { port, console: logger });
       await assert.rejects(server.listen(), { code: 'EADDRINUSE' });
       assert.ok(warnings.some((line) => line.includes('EADDRINUSE')));
@@ -428,8 +391,8 @@ test('STUN Binding server', { timeout: 30000 }, async (t) => {
       await bindUdp(udp4, port, '0.0.0.0');
       await bindUdp(udp6, port, '::');
       await server.close();
-      await closeUdp(udp4);
-      await closeUdp(udp6);
+      await closeSocket(udp4);
+      await closeSocket(udp6);
 
       warnings.length = 0;
       const automatic = createServer(t, { console: logger });
@@ -451,7 +414,7 @@ test('STUN Binding server', { timeout: 30000 }, async (t) => {
       assert.notStrictEqual(automatic.ports.udp, port);
       assert.strictEqual(automatic.ports.tcp, automatic.ports.udp);
 
-      await closeServer(occupied);
+      await closeSocket(occupied);
       const replacement = createServer(t, { port });
       await replacement.listen();
       await replacement.close();

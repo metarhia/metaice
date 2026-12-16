@@ -3,12 +3,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { setImmediate: nextTurn } = require('node:timers/promises');
 
 const helpers = require('./turn-helpers.js');
 const { credentials, iceServers, isPrivate } = require('../metaice.js');
 const { createNonce } = require('../lib/credentials.js');
 
 const { loadIce, turnOptions, clientAuth, packet, codeOf, TRANSPORT } = helpers;
+const { expectCode, peerAttribute, appendUnsigned } = helpers;
 const REMOTE = { address: '127.0.0.1', port: 50000, family: 'IPv4' };
 
 const fixture = (t, options = turnOptions()) => {
@@ -32,13 +34,6 @@ const fixture = (t, options = turnOptions()) => {
   return { ...loaded, socket, packets, auth, exchange };
 };
 
-const verify = (stun, buffer, key, code = 0) => {
-  const message = stun.decode(buffer);
-  assert.equal(codeOf(buffer), code);
-  assert.equal(stun.verifyFingerprint(buffer, message), true);
-  assert.equal(stun.verifyIntegrity(buffer, message, key), true);
-};
-
 test('TURN defaults and options keep STUN independent', async (t) => {
   const { config, packets, exchange, stun } = fixture(t, {});
   assert.equal(config.secret, '');
@@ -60,7 +55,7 @@ test('TURN defaults and options keep STUN independent', async (t) => {
 });
 
 test('TURN authentication rejects invalid identities and nonces', async (t) => {
-  const { ice, stun, auth, exchange, config } = fixture(t);
+  const { ice, auth, exchange, config } = fixture(t);
   assert.equal(codeOf(await exchange('allocate', [], null)), 401);
   const identities = [
     { ...auth, username: 'malformed' },
@@ -73,32 +68,29 @@ test('TURN authentication rejects invalid identities and nonces', async (t) => {
     assert.equal(codeOf(buffer), 401);
   }
   const nonce = createNonce(config.secret, '127.0.0.1', Date.now() - 601000);
-  verify(
-    stun,
+  expectCode(
     await exchange('allocate', [TRANSPORT], {
       ...auth,
       nonce,
     }),
-    auth.key,
     438,
+    auth.key,
   );
-  verify(
-    stun,
+  expectCode(
     await exchange('allocate', [TRANSPORT], {
       ...auth,
       nonce: createNonce(config.secret, '127.0.0.2'),
     }),
-    auth.key,
     438,
+    auth.key,
   );
-  verify(
-    stun,
+  expectCode(
     await exchange('allocate', [TRANSPORT], {
       ...auth,
       nonce: crypto.randomBytes(80).toString('base64url'),
     }),
-    auth.key,
     438,
+    auth.key,
   );
   const identity = credentials({ ...config, peer: 'peer' });
   const expected = crypto
@@ -111,35 +103,30 @@ test('TURN authentication rejects invalid identities and nonces', async (t) => {
 
 test('authenticated errors retain integrity and fingerprint', async (t) => {
   const { stun, auth, exchange } = fixture(t);
-  verify(stun, await exchange('allocate', []), auth.key, 400);
+  expectCode(await exchange('allocate', []), 400, auth.key);
   const tcp = { type: 0x0019, value: Buffer.from([6, 0, 0, 0]) };
-  verify(stun, await exchange('allocate', [tcp]), auth.key, 442);
+  expectCode(await exchange('allocate', [tcp]), 442, auth.key);
   const family = { type: 0x0017, value: Buffer.from([2, 0, 0, 0]) };
-  verify(stun, await exchange('allocate', [TRANSPORT, family]), auth.key, 440);
+  expectCode(await exchange('allocate', [TRANSPORT, family]), 440, auth.key);
   const unknown = { type: 0x1234, value: Buffer.alloc(0) };
   const reply = await exchange('allocate', [TRANSPORT, unknown]);
-  verify(stun, reply, auth.key, 420);
+  expectCode(reply, 420, auth.key);
   assert.equal(
     stun.find(stun.decode(reply), 0x000a).value.readUInt16BE(0),
     0x1234,
   );
-  verify(stun, await exchange('refresh', []), auth.key, 437);
+  expectCode(await exchange('refresh', []), 437, auth.key);
 });
 
 test('only integrity-covered attributes affect TURN state', async (t) => {
   const { ice, stun, socket, packets, auth } = fixture(t);
   const signed = packet('allocate', [], auth);
-  const message = stun.decode(signed);
-  const integrity = stun.find(message, 0x0008);
-  const end = integrity.offset + 24;
-  const bytes = signed.subarray(0, end);
-  const transport = stun.attribute(TRANSPORT.type, TRANSPORT.value);
-  const forged = Buffer.concat([bytes, transport]);
-  forged.writeUInt16BE(forged.length - 20, 2);
+  const forged = appendUnsigned(signed, TRANSPORT);
   await ice.receive(socket, forged, REMOTE);
-  verify(stun, packets.at(-1), auth.key, 400);
+  expectCode(packets.at(-1), 400, auth.key);
   assert.equal(ice.allocations.size, 0);
   const unsigned = packet('refresh', [], null);
+  const end = signed.length - stun.FINGERPRINT_SIZE;
   const tail = signed.subarray(20, end);
   const invalid = Buffer.concat([unsigned.subarray(0, 20), tail]);
   invalid.writeUInt16BE(invalid.length - 20, 2);
@@ -175,8 +162,7 @@ test('private peer policy covers IPv4, IPv6 and mapped addresses', () => {
 });
 
 test('UDP allocation replay, ownership, expiry and bounded rate', async (t) => {
-  const { ice, stun, config, auth, exchange, socket, packets, logs } =
-    fixture(t);
+  const { ice, config, auth, exchange, socket, packets, logs } = fixture(t);
   const sends = [];
   let closed = 0;
   ice.openRelay = async (allocation) => {
@@ -196,27 +182,27 @@ test('UDP allocation replay, ownership, expiry and bounded rate', async (t) => {
   const success = await exchange('allocate', [TRANSPORT], auth, {
     transactionId,
   });
-  verify(stun, success, auth.key);
+  expectCode(success, 0, auth.key);
   const replay = await exchange('allocate', [TRANSPORT], auth, {
     transactionId,
   });
   assert.equal(success.equals(replay), true);
-  verify(stun, await exchange('allocate', [TRANSPORT]), auth.key, 437);
+  expectCode(await exchange('allocate', [TRANSPORT]), 437, auth.key);
   const other = clientAuth(ice, 'other');
-  verify(stun, await exchange('refresh', [], other), other.key, 441);
+  expectCode(await exchange('refresh', [], other), 441, other.key);
   const allocation = ice.allocations.values().next().value;
   const requestId = crypto.randomBytes(12);
-  const peer = helpers.peerAttribute(requestId, 42000);
+  const peer = peerAttribute(requestId, 42000);
   const permission = await exchange('createPermission', [peer], auth, {
     transactionId: requestId,
   });
-  verify(stun, permission, auth.key);
+  expectCode(permission, 0, auth.key);
   assert.equal(allocation.permissions.has('127.0.0.1'), true);
   assert.equal(allocation.take(config.relayBitrate / 8 + 1), false);
   assert.ok(allocation.dropped > 0);
   const previous = packets.length;
   const sendId = crypto.randomBytes(12);
-  const destination = helpers.peerAttribute(sendId, 43000);
+  const destination = peerAttribute(sendId, 43000);
   const data = { type: 0x0013, value: Buffer.from('payload') };
   const indication = packet('send', [destination, data], null, {
     transactionId: sendId,
@@ -239,9 +225,7 @@ test('UDP allocation replay, ownership, expiry and bounded rate', async (t) => {
   assert.equal(sends.length, 1);
   allocation.expires = Date.now() - 1;
   ice.sweep();
-  await new Promise((resolve) => {
-    setImmediate(resolve);
-  });
+  await nextTurn();
   assert.equal(ice.allocations.size, 0);
   assert.equal(closed, 1);
   assert.deepEqual(ice.stats(), {
@@ -275,7 +259,7 @@ test('UDP allocation replay, ownership, expiry and bounded rate', async (t) => {
 });
 
 test('Pending Allocate replay shares one bind and response', async (t) => {
-  const { ice, stun, socket, packets, auth } = fixture(t);
+  const { ice, socket, packets, auth } = fixture(t);
   const { promise, resolve } = Promise.withResolvers();
   let binds = 0;
   ice.openRelay = async (allocation) => {
@@ -290,7 +274,7 @@ test('Pending Allocate replay shares one bind and response', async (t) => {
   assert.equal(binds, 1);
   const another = packet('allocate', [TRANSPORT], auth);
   await ice.receive(socket, another, REMOTE);
-  verify(stun, packets.at(-1), auth.key, 437);
+  expectCode(packets.at(-1), 437, auth.key);
   resolve();
   await Promise.all([first, repeated]);
   assert.equal(packets.at(-1).equals(packets.at(-2)), true);
@@ -301,7 +285,7 @@ test('Pending Allocate replay shares one bind and response', async (t) => {
 
 test('Permissions enforce family, atomicity and integrity', async (t) => {
   const f = fixture(t, turnOptions(false));
-  const { ice, stun, auth, exchange, socket, packets } = f;
+  const { ice, auth, exchange, socket, packets } = f;
   ice.openRelay = async (allocation) => {
     allocation.port = 45000;
     return { close: (done) => done() };
@@ -309,42 +293,33 @@ test('Permissions enforce family, atomicity and integrity', async (t) => {
   await exchange('allocate', [TRANSPORT]);
   const allocation = ice.allocations.values().next().value;
   const transactionId = crypto.randomBytes(12);
-  const publicPeer = helpers.peerAttribute(transactionId, 9000, '198.51.100.1');
-  const privatePeer = helpers.peerAttribute(transactionId, 9000, '192.168.0.1');
-  verify(
-    stun,
+  const publicPeer = peerAttribute(transactionId, 9000, '198.51.100.1');
+  const privatePeer = peerAttribute(transactionId, 9000, '192.168.0.1');
+  expectCode(
     await exchange('createPermission', [publicPeer, privatePeer], auth, {
       transactionId,
     }),
-    auth.key,
     403,
+    auth.key,
   );
   assert.equal(allocation.permissions.size, 0);
   const v6Id = crypto.randomBytes(12);
-  const ipv6 = helpers.peerAttribute(v6Id, 9000, '2001:db8::1');
-  verify(
-    stun,
+  const ipv6 = peerAttribute(v6Id, 9000, '2001:db8::1');
+  expectCode(
     await exchange('createPermission', [ipv6], auth, {
       transactionId: v6Id,
     }),
-    auth.key,
     443,
+    auth.key,
   );
   const forgedId = crypto.randomBytes(12);
-  const forgedPeer = helpers.peerAttribute(forgedId, 9000, '198.51.100.1');
+  const forgedPeer = peerAttribute(forgedId, 9000, '198.51.100.1');
   const signed = packet('createPermission', [], auth, {
     transactionId: forgedId,
   });
-  const decoded = stun.decode(signed);
-  const integrity = stun.find(decoded, 0x0008);
-  const prefix = signed.subarray(0, integrity.offset + 24);
-  const forged = Buffer.concat([
-    prefix,
-    stun.attribute(0x0012, forgedPeer.value),
-  ]);
-  forged.writeUInt16BE(forged.length - 20, 2);
+  const forged = appendUnsigned(signed, forgedPeer);
   await ice.receive(socket, forged, REMOTE);
-  verify(stun, packets.at(-1), auth.key, 400);
+  expectCode(packets.at(-1), 400, auth.key);
   assert.equal(allocation.permissions.size, 0);
   const expiry = allocation.expires;
   const invalid = packet(
@@ -357,24 +332,23 @@ test('Permissions enforce family, atomicity and integrity', async (t) => {
   assert.equal(ice.allocations.size, 1);
   assert.equal(allocation.expires, expiry);
   const permittedId = crypto.randomBytes(12);
-  const permitted = helpers.peerAttribute(permittedId, 9000, '198.51.100.1');
-  verify(
-    stun,
+  const permitted = peerAttribute(permittedId, 9000, '198.51.100.1');
+  expectCode(
     await exchange('createPermission', [permitted], auth, {
       transactionId: permittedId,
     }),
+    0,
     auth.key,
   );
   assert.equal(allocation.permissions.size, 1);
   const mappedId = crypto.randomBytes(12);
-  const mapped = helpers.peerAttribute(mappedId, 9000, '::ffff:808:808');
-  verify(
-    stun,
+  const mapped = peerAttribute(mappedId, 9000, '::ffff:808:808');
+  expectCode(
     await exchange('createPermission', [mapped], auth, {
       transactionId: mappedId,
     }),
-    auth.key,
     403,
+    auth.key,
   );
   assert.equal(allocation.permissions.size, 1);
   await ice.close();
@@ -437,9 +411,7 @@ test('close awaits allocations already removed by sweep', async (t) => {
     closing.resolve();
   };
   const stopped = shutdown();
-  await new Promise((resolve) => {
-    setImmediate(resolve);
-  });
+  await nextTurn();
   assert.equal(closed, 1);
   assert.equal(ice.closingAllocations.size, 1);
   assert.equal(allocation.close(), allocation.close());
@@ -450,11 +422,11 @@ test('close awaits allocations already removed by sweep', async (t) => {
 });
 
 test('failed relay opens release allocation ownership', async (t) => {
-  const { ice, stun, auth, exchange } = fixture(t);
+  const { ice, auth, exchange } = fixture(t);
   ice.openRelay = async () => {
     throw new Error('relay bind failed');
   };
-  verify(stun, await exchange('allocate', [TRANSPORT]), auth.key, 508);
+  expectCode(await exchange('allocate', [TRANSPORT]), 508, auth.key);
   assert.equal(ice.allocations.size, 0);
   assert.equal(ice.closingAllocations.size, 0);
   assert.deepEqual(ice.stats(), {
@@ -466,10 +438,10 @@ test('failed relay opens release allocation ownership', async (t) => {
 });
 
 test('transaction collisions drop and cache stays bounded', async (t) => {
-  const { ice, stun, socket, auth, packets, exchange } = fixture(t);
+  const { ice, socket, auth, packets, exchange } = fixture(t);
   const transactionId = crypto.randomBytes(12);
   const first = await exchange('allocate', [], auth, { transactionId });
-  verify(stun, first, auth.key, 400);
+  expectCode(first, 400, auth.key);
   const count = packets.length;
   await exchange('allocate', [TRANSPORT], auth, { transactionId });
   assert.equal(packets.length, count);

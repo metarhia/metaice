@@ -2,27 +2,37 @@
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const dgram = require('node:dgram');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const { test } = require('node:test');
-const { setTimeout: delay } = require('node:timers/promises');
 const tls = require('node:tls');
 
 const { protocols, stun } = require('../metaice.js');
 const { relaySlice, start } = require('../lib/service.js');
+const { closeSocket } = require('../lib/sockets.js');
 const helpers = require('./turn-helpers.js');
 
-const { turnOptions, clientAuth, packet, codeOf } = helpers;
-const { peerAttribute, TRANSPORT } = helpers;
+const { loadIce, turnOptions, clientAuth, packet, codeOf } = helpers;
+const { expectCode, assertAllocated, peerAttribute, TRANSPORT } = helpers;
 const { channelNumber, channelPacket, createLogger } = helpers;
-const { closeUdp, reservePort, reserveRange } = helpers;
+const { reservePort, reserveRange, assertUdpFree, waitUdpFree } = helpers;
+const { openUdp, openFrames } = helpers;
 
 const SLICE_ERROR = 'Invalid relay thread or port range';
 const TLS_KEY = path.join(__dirname, 'fixtures/turn-key.pem');
 const TLS_CERT = path.join(__dirname, 'fixtures/turn-cert.pem');
+const TCP = {
+  connect: net.connect,
+  connected: 'connect',
+  accepted: 'connection',
+};
+const TLS = {
+  connect: tls.connect,
+  connected: 'secureConnect',
+  accepted: 'secureConnection',
+};
 
 const reserveExact = async (ports) => {
   const sockets = [];
@@ -32,7 +42,7 @@ const reserveExact = async (ports) => {
     }
     return sockets;
   } catch (error) {
-    await Promise.all(sockets.map((socket) => closeUdp(socket)));
+    await Promise.all(sockets.map(closeSocket));
     throw error;
   }
 };
@@ -40,14 +50,13 @@ const reserveExact = async (ports) => {
 const findHalves = async (t) => {
   const hint = await reservePort(0);
   const hintPort = hint.address().port;
-  await closeUdp(hint);
+  await closeSocket(hint);
   for (let attempt = 0; attempt < 40; attempt++) {
     const startPort = hintPort + attempt;
     if (startPort + 199 > 65535) break;
     try {
       const sockets = await reserveExact([startPort, startPort + 100]);
-      const release = () =>
-        Promise.all(sockets.map((socket) => closeUdp(socket)));
+      const release = () => Promise.all(sockets.map(closeSocket));
       t.after(release);
       return { sockets, release, range: [startPort, startPort + 199] };
     } catch (error) {
@@ -73,110 +82,14 @@ const providerOptions = (relayPorts, extra = {}) => ({
 });
 
 const authFor = (options, peer) => {
-  const ice = {
-    options: {
-      realm: 'metaice',
-      credentialTtl: 86400,
-      secret: options.secret,
-    },
-  };
-  return clientAuth(ice, peer, '127.0.0.1');
+  const { ice } = loadIce(options);
+  return clientAuth(ice, peer);
 };
 
-const openFrames = (socket) => {
-  const queue = [];
-  let pending = null;
-  let buffer = Buffer.alloc(0);
-  const take = (frame) => {
-    if (!pending) {
-      queue.push(frame);
-      return;
-    }
-    const current = pending;
-    pending = null;
-    clearTimeout(current.timer);
-    current.resolve(frame);
-  };
-  socket.on('data', (chunk) => {
-    buffer = buffer.length > 0 ? Buffer.concat([buffer, chunk]) : chunk;
-    while (buffer.length >= 4) {
-      const isChannel = buffer[0] >= 0x40 && buffer[0] <= 0x4f;
-      const size = buffer.readUInt16BE(2);
-      const length = isChannel ? 4 + Math.ceil(size / 4) * 4 : 20 + size;
-      if (buffer.length < length) return;
-      const frame = Buffer.from(buffer.subarray(0, length));
-      buffer = buffer.subarray(length);
-      take(frame);
-    }
-  });
-  socket.on('error', (error) => {
-    if (!pending) return;
-    const current = pending;
-    pending = null;
-    clearTimeout(current.timer);
-    current.reject(error);
-  });
-  const next = (timeoutMs = 2000) => {
-    if (queue.length > 0) return Promise.resolve(queue.shift());
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending = null;
-        reject(new Error('stream response timeout'));
-      }, timeoutMs);
-      pending = { resolve, reject, timer };
-    });
-  };
-  return { next };
-};
-
-const openUdp = async (t) => {
-  const socket = dgram.createSocket('udp4');
-  const queue = [];
-  let pending = null;
-  socket.on('message', (buffer) => {
-    const copy = Buffer.from(buffer);
-    if (!pending) {
-      queue.push(copy);
-      return;
-    }
-    const current = pending;
-    pending = null;
-    clearTimeout(current.timer);
-    current.resolve(copy);
-  });
-  socket.on('error', (error) => {
-    if (!pending) throw error;
-    const current = pending;
-    pending = null;
-    clearTimeout(current.timer);
-    current.reject(error);
-  });
-  t.after(() => closeUdp(socket));
-  const ready = once(socket, 'listening');
-  socket.bind(0, '127.0.0.1');
-  await ready;
-  const next = (timeoutMs = 2000) => {
-    if (queue.length > 0) return Promise.resolve(queue.shift());
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending = null;
-        reject(new Error('UDP response timeout'));
-      }, timeoutMs);
-      pending = { resolve, reject, timer };
-    });
-  };
-  const remote = () => {
-    const address = socket.address();
-    return {
-      address: address.address,
-      port: address.port,
-      family: address.family,
-    };
-  };
-  const send = (buffer, port) => {
-    socket.send(buffer, port, '127.0.0.1');
-  };
-  return { socket, next, remote, send, port: socket.address().port };
+const datagramLink = (handle, client, impress) => {
+  const remote = client.socket.address();
+  const deliver = (buffer) => handle.datagram(buffer, remote, impress.socket);
+  return { deliver, next: client.next };
 };
 
 const connectionInfo = (socket, tlsOn) => {
@@ -191,64 +104,42 @@ const connectionInfo = (socket, tlsOn) => {
   return { port, transport, tls, servername, alpn, remote };
 };
 
-const openTcp = async (t) => {
-  const listener = net.createServer();
-  await new Promise((resolve) => {
-    listener.listen(0, '127.0.0.1', resolve);
+const openPair = async (t, listener, protocol) => {
+  const { connect, connected, accepted } = protocol;
+  const ready = once(listener, 'listening');
+  listener.listen(0, '127.0.0.1');
+  await ready;
+  const { promise, resolve } = Promise.withResolvers();
+  listener.once(accepted, (socket) => {
+    socket.pause();
+    resolve(socket);
   });
-  const acceptedPromise = new Promise((resolve) => {
-    listener.once('connection', (socket) => {
-      socket.pause();
-      resolve(socket);
-    });
+  const client = connect({
+    port: listener.address().port,
+    host: '127.0.0.1',
+    rejectUnauthorized: false,
   });
-  const port = listener.address().port;
-  const client = net.connect({ port, host: '127.0.0.1' });
-  let accepted = null;
+  let server = null;
   t.after(() => {
     client.destroy();
-    if (accepted) accepted.destroy();
+    if (server) server.destroy();
     listener.close();
   });
   client.setNoDelay(true);
-  const connected = once(client, 'connect');
-  accepted = await acceptedPromise;
-  await connected;
-  const frames = openFrames(client);
-  return { client, accepted, next: frames.next, port: client.localPort };
+  const opened = once(client, connected);
+  server = await promise;
+  await opened;
+  const next = openFrames(client);
+  return { client, accepted: server, next, port: client.localPort };
 };
+
+const openTcp = (t) => openPair(t, net.createServer(), TCP);
 
 const openTls = async (t) => {
   const key = await fs.readFile(TLS_KEY);
   const cert = await fs.readFile(TLS_CERT);
   const listener = tls.createServer({ key, cert });
-  await new Promise((resolve) => {
-    listener.listen(0, '127.0.0.1', resolve);
-  });
-  const acceptedPromise = new Promise((resolve) => {
-    listener.once('secureConnection', (socket) => {
-      socket.pause();
-      resolve(socket);
-    });
-  });
-  const port = listener.address().port;
-  const client = tls.connect({
-    port,
-    host: '127.0.0.1',
-    rejectUnauthorized: false,
-  });
-  let accepted = null;
-  t.after(() => {
-    client.destroy();
-    if (accepted) accepted.destroy();
-    listener.close();
-  });
-  client.setNoDelay(true);
-  const connected = once(client, 'secureConnect');
-  accepted = await acceptedPromise;
-  await connected;
-  const frames = openFrames(client);
-  return { client, accepted, next: frames.next, port: client.localPort };
+  return openPair(t, listener, TLS);
 };
 
 const assertHandler = (handle) => {
@@ -277,15 +168,6 @@ const assertBinding = (buffer, port) => {
   assert.equal(mapped.port, port);
 };
 
-const assertAllocated = (buffer, key) => {
-  assert.equal(codeOf(buffer), 0);
-  const message = stun.decode(buffer);
-  assert.equal(stun.verifyIntegrity(buffer, message, key), true);
-  assert.equal(stun.verifyFingerprint(buffer, message), true);
-  const value = stun.find(message, stun.ATTRIBUTES.xorRelayedAddress).value;
-  return stun.readAddress(value, message.transactionId);
-};
-
 const proveTurn = async (link) => {
   const binding = await sendRequest(link, 'binding', [], null);
   assertBinding(binding, link.localPort);
@@ -302,10 +184,7 @@ const proveTurn = async (link) => {
   const bound = await sendRequest(link, 'channelBind', attributes, identity, {
     transactionId,
   });
-  assert.equal(codeOf(bound), 0);
-  const boundMessage = stun.decode(bound);
-  const intact = stun.verifyIntegrity(bound, boundMessage, identity.key);
-  assert.equal(intact, true);
+  expectCode(bound, 0, identity.key);
   const outbound = link.peer.next();
   link.deliver(channelPacket(0x4000, Buffer.from('odd'), true));
   assert.equal((await outbound).toString(), 'odd');
@@ -327,23 +206,6 @@ const proveTurn = async (link) => {
   assert.equal(logged, true);
   assertNoListen(link.logs);
   return relay;
-};
-
-const waitUntilFree = async (port) => {
-  const deadline = Date.now() + 4000;
-  let failure = new Error('Relay port stayed busy');
-  while (Date.now() < deadline) {
-    try {
-      const socket = await reservePort(port);
-      await closeUdp(socket);
-      return;
-    } catch (error) {
-      failure = error;
-      if (error.code !== 'EADDRINUSE') throw error;
-      await delay(50);
-    }
-  }
-  throw failure;
 };
 
 test('protocols match package.json', () => {
@@ -479,10 +341,8 @@ test(
     const client = await openUdp(t);
     const peer = await openUdp(t);
     await reserved.release();
-    const remote = {
-      address: client.remote().address,
-      port: client.remote().port,
-    };
+    const { address, port } = client.socket.address();
+    const remote = { address, port };
     const link = {
       deliver: (buffer) => handle.datagram(buffer, remote, impress.socket),
       next: client.next,
@@ -514,10 +374,8 @@ test(
     assertHandler(left);
     const impress = await openUdp(t);
     const client = await openUdp(t);
-    await closeUdp(leftSocket);
-    const remote = client.remote();
-    const deliver = (buffer) => left.datagram(buffer, remote, impress.socket);
-    const link = { deliver, next: client.next };
+    await closeSocket(leftSocket);
+    const link = datagramLink(left, client, impress);
     const auth = authFor(options, 'slice-peer');
     const success = await sendRequest(link, 'allocate', [TRANSPORT], auth);
     const relay = assertAllocated(success, auth.key);
@@ -531,13 +389,8 @@ test(
     const right = await start(options, threadContext(rightLogs, 1, 2));
     t.after(() => right.stop());
     const other = await openUdp(t);
-    await closeUdp(rightSocket);
-    const rightLink = {
-      deliver: (buffer) => {
-        right.datagram(buffer, other.remote(), impress.socket);
-      },
-      next: other.next,
-    };
+    await closeSocket(rightSocket);
+    const rightLink = datagramLink(right, other, impress);
     const opened = await sendRequest(rightLink, 'allocate', [TRANSPORT], auth);
     const second = assertAllocated(opened, auth.key);
     assert.equal(second.port, halves.range[0] + 100);
@@ -563,12 +416,7 @@ test(
     const lowAuth = authFor(unevenOptions, 'extra-peer');
     const ports = [];
     for (const endpoint of lowClients) {
-      const lowLink = {
-        deliver: (buffer) => {
-          low.datagram(buffer, endpoint.remote(), impress.socket);
-        },
-        next: endpoint.next,
-      };
+      const lowLink = datagramLink(low, endpoint, impress);
       const reply = await sendRequest(
         lowLink,
         'allocate',
@@ -583,12 +431,7 @@ test(
       uneven.range[0] + 1,
       uneven.range[0] + 2,
     ]);
-    const overflowLink = {
-      deliver: (buffer) => {
-        low.datagram(buffer, overflow.remote(), impress.socket);
-      },
-      next: overflow.next,
-    };
+    const overflowLink = datagramLink(low, overflow, impress);
     const denied = await sendRequest(
       overflowLink,
       'allocate',
@@ -600,12 +443,7 @@ test(
     const highLogs = [];
     const high = await start(unevenOptions, threadContext(highLogs, 1, 2));
     t.after(() => high.stop());
-    const highLink = {
-      deliver: (buffer) => {
-        high.datagram(buffer, highClient.remote(), impress.socket);
-      },
-      next: highClient.next,
-    };
+    const highLink = datagramLink(high, highClient, impress);
     const highAuth = authFor(unevenOptions, 'high-peer');
     const highReply = await sendRequest(
       highLink,
@@ -666,12 +504,7 @@ test(
     const impress = await openUdp(t);
     const client = await openUdp(t);
     await reserved.release();
-    const link = {
-      deliver: (buffer) => {
-        handle.datagram(buffer, client.remote(), impress.socket);
-      },
-      next: client.next,
-    };
+    const link = datagramLink(handle, client, impress);
     const auth = authFor(options, 'stop-peer');
     const success = await sendRequest(link, 'allocate', [TRANSPORT], auth);
     const relay = assertAllocated(success, auth.key);
@@ -685,8 +518,7 @@ test(
     assert.equal(typeof again.then, 'function');
     await again;
     await acceptedClosed;
-    const reused = await reservePort(relay.port);
-    await closeUdp(reused);
+    await assertUdpFree(relay.port);
     assert.equal(impress.socket.address().port, impressPort);
   },
 );
@@ -705,17 +537,12 @@ test(
     const impress = await openUdp(t);
     const client = await openUdp(t);
     await reserved.release();
-    const link = {
-      deliver: (buffer) => {
-        handle.datagram(buffer, client.remote(), impress.socket);
-      },
-      next: client.next,
-    };
+    const link = datagramLink(handle, client, impress);
     const auth = authFor(options, 'sweep-peer');
     const success = await sendRequest(link, 'allocate', [TRANSPORT], auth);
     const relay = assertAllocated(success, auth.key);
     await assert.rejects(reservePort(relay.port), { code: 'EADDRINUSE' });
-    await waitUntilFree(relay.port);
+    await waitUdpFree(relay.port);
     await handle.stop();
   },
 );
