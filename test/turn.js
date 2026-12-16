@@ -16,7 +16,7 @@ const fixture = (t, options = turnOptions()) => {
   t.after(() => loaded.ice.close());
   const packets = [];
   const socket = {
-    transport: 'udp4',
+    transport: 'udp',
     socket: {
       address: () => ({ address: '0.0.0.0', port: 3478 }),
       send: (buffer) => packets.push(buffer),
