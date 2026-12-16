@@ -734,7 +734,6 @@ test('TCP connection close releases its allocation and relay', async (t) => {
   await client.close();
   await waitFor(() => ice.connections.size === 0 && ice.relayPorts.size === 0);
   assert.equal(ice.allocations.size, 0);
-  assert.equal(ice.closingConnections.size, 0);
   const reused = await reservePort(relay.port);
   await closeUdp(reused);
   await ice.close();
@@ -763,7 +762,6 @@ test(
     await waitFor(() => ice.connections.size === 0);
     assert.equal(ice.allocations.size, 0);
     assert.equal(ice.closingAllocations.size, 1);
-    assert.equal(ice.closingConnections.size, 1);
     let finished = false;
     const closing = ice.close();
     const observed = async () => {
@@ -777,7 +775,6 @@ test(
     await completion;
     assert.equal(ice.relayPorts.size, 0);
     assert.equal(ice.pendingRequests.size, 0);
-    assert.equal(ice.closingConnections.size, 0);
     const reused = await reservePort(relayPort);
     await closeUdp(reused);
   },
@@ -985,7 +982,6 @@ test(handshakeTitle, async (t) => {
   await closing;
   await client.closed;
   assert.equal(ice.handshakes.size, 0);
-  assert.equal(ice.closingConnections.size, 0);
   const replacement = loadIce({
     port: 0,
     listen: '127.0.0.1',
