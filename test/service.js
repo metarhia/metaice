@@ -2,28 +2,18 @@
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { once } = require('node:events');
 const path = require('node:path');
 const { test } = require('node:test');
 
 const { start } = require('../metaice.js');
-const { createLogger, waitTcpFree } = require('./turn-helpers.js');
+const helpers = require('./turn-helpers.js');
 
-const EXIT_MS = 4000;
+const { createLogger, waitTcpFree, waitForExit } = helpers;
 
 const readPorts = (logs) => {
   const ports = logs.find((entry) => entry && typeof entry.tcp === 'number');
   assert.ok(ports);
   return ports;
-};
-
-const waitForExit = async (child) => {
-  const timer = setTimeout(() => {
-    child.kill('SIGKILL');
-  }, EXIT_MS);
-  const result = await once(child, 'close');
-  clearTimeout(timer);
-  return result[0];
 };
 
 test('requiring metaice opens nothing', async () => {

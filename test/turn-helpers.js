@@ -9,14 +9,14 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const { IceServer, stun, credentials } = require('../metaice.js');
 const { createNonce } = require('../lib/credentials.js');
+const { closeSocket } = require('../lib/sockets.js');
 
 const { ATTRIBUTES } = stun;
 const TRANSPORT = {
   type: ATTRIBUTES.requestedTransport,
   value: Buffer.from([17, 0, 0, 0]),
 };
-const DGRAM_CLOSED = 'ERR_SOCKET_DGRAM_NOT_RUNNING';
-const SERVER_CLOSED = 'ERR_SERVER_NOT_RUNNING';
+const EXIT_MS = 5000;
 
 const createLogger = (logs) => ({
   log: (value) => logs.push(value),
@@ -113,36 +113,36 @@ const channelPacket = (number, data, isPadded = false) => {
   return buffer;
 };
 
-const closeUdp = (socket) =>
-  new Promise((resolve, reject) => {
-    const finish = (error) => {
-      if (error && error.code !== DGRAM_CLOSED) reject(error);
-      else resolve();
-    };
-    try {
-      socket.close(finish);
-    } catch (error) {
-      finish(error);
-    }
-  });
+const appendUnsigned = (signed, attribute) => {
+  const message = stun.decode(signed);
+  const integrity = stun.find(message, ATTRIBUTES.messageIntegrity);
+  const end = integrity.offset + stun.INTEGRITY_SIZE;
+  const tail = stun.attribute(attribute.type, attribute.value);
+  const forged = Buffer.concat([signed.subarray(0, end), tail]);
+  forged.writeUInt16BE(forged.length - stun.HEADER_SIZE, 2);
+  return forged;
+};
 
-const closeServer = (server) =>
-  new Promise((resolve, reject) => {
-    server.close((error) => {
-      if (error && error.code !== SERVER_CLOSED) reject(error);
-      else resolve();
-    });
-  });
+const assertAllocated = (reply, key) => {
+  expectCode(reply, 0, key);
+  const message = stun.decode(reply);
+  const { value } = stun.find(message, ATTRIBUTES.xorRelayedAddress);
+  return stun.readAddress(value, message.transactionId);
+};
+
+const bindUdp = async (socket, port = 0, address = '127.0.0.1') => {
+  const ready = once(socket, 'listening');
+  socket.bind(port, address);
+  await ready;
+};
 
 const reservePort = async (port) => {
   const socket = dgram.createSocket('udp4');
   try {
-    const ready = once(socket, 'listening');
-    socket.bind(port, '127.0.0.1');
-    await ready;
+    await bindUdp(socket, port);
     return socket;
   } catch (error) {
-    await closeUdp(socket);
+    await closeSocket(socket);
     throw error;
   }
 };
@@ -152,7 +152,7 @@ const reserveRange = async (t, count) => {
     const first = await reservePort(0);
     const port = first.address().port;
     const sockets = [first];
-    const release = () => Promise.all(sockets.map(closeUdp));
+    const release = () => Promise.all(sockets.map(closeSocket));
     if (port + count > 65536) {
       await release();
       continue;
@@ -171,20 +171,30 @@ const reserveRange = async (t, count) => {
   throw new Error('No contiguous UDP relay range available');
 };
 
-const listenTcp = async (port) => {
+const listenTcp = async (port = 0) => {
   const server = net.createServer();
   const ready = once(server, 'listening');
   server.listen({ port, host: '127.0.0.1' });
   await ready;
-  await closeServer(server);
+  return server;
 };
 
-const waitTcpFree = async (port) => {
-  const deadline = Date.now() + 2000;
+const assertUdpFree = async (port) => {
+  const socket = await reservePort(port);
+  await closeSocket(socket);
+};
+
+const assertTcpFree = async (port) => {
+  const server = await listenTcp(port);
+  await closeSocket(server);
+};
+
+const waitFree = async (assertFree, port) => {
+  const deadline = Date.now() + 4000;
   let failure = new Error('Port stayed busy');
   while (Date.now() < deadline) {
     try {
-      await listenTcp(port);
+      await assertFree(port);
       return;
     } catch (error) {
       failure = error;
@@ -193,6 +203,152 @@ const waitTcpFree = async (port) => {
     }
   }
   throw failure;
+};
+
+const waitUdpFree = (port) => waitFree(assertUdpFree, port);
+
+const waitTcpFree = (port) => waitFree(assertTcpFree, port);
+
+const createQueue = (label) => {
+  const items = [];
+  let pending = null;
+  const takePending = () => {
+    const current = pending;
+    pending = null;
+    clearTimeout(current.timer);
+    return current;
+  };
+  const push = (item) => {
+    if (pending) takePending().resolve(item);
+    else items.push(item);
+  };
+  const fail = (error) => {
+    if (pending) takePending().reject(error);
+  };
+  const next = (timeoutMs = 2000) => {
+    if (items.length > 0) return Promise.resolve(items.shift());
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const timer = setTimeout(() => {
+      fail(new Error(`${label} response timeout`));
+    }, timeoutMs);
+    pending = { resolve, reject, timer };
+    return promise;
+  };
+  return { push, fail, next };
+};
+
+const openUdp = async (t) => {
+  const socket = dgram.createSocket('udp4');
+  const { push, next } = createQueue('UDP');
+  socket.on('message', push);
+  t.after(() => closeSocket(socket));
+  await bindUdp(socket);
+  const send = (buffer, port) => {
+    socket.send(buffer, port, '127.0.0.1');
+  };
+  return { socket, next, send, port: socket.address().port };
+};
+
+const openFrames = (socket) => {
+  const { push, fail, next } = createQueue('stream');
+  let buffer = Buffer.alloc(0);
+  socket.on('error', fail);
+  socket.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 4) {
+      const isChannel = buffer[0] >= 0x40 && buffer[0] <= 0x4f;
+      const size = buffer.readUInt16BE(2);
+      const length = isChannel ? 4 + Math.ceil(size / 4) * 4 : 20 + size;
+      if (buffer.length < length) return;
+      push(buffer.subarray(0, length));
+      buffer = buffer.subarray(length);
+    }
+  });
+  return next;
+};
+
+const exchangeUdp = (socket, port, buffer, options = {}) =>
+  new Promise((resolve, reject) => {
+    const { address = '127.0.0.1', timeoutMs = 2000 } = options;
+    let cleanup = null;
+    const onMessage = (reply) => {
+      cleanup();
+      resolve(reply);
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      onError(new Error('No STUN reply'));
+    }, timeoutMs);
+    cleanup = () => {
+      clearTimeout(timer);
+      socket.off('message', onMessage);
+      socket.off('error', onError);
+    };
+    socket.once('message', onMessage);
+    socket.once('error', onError);
+    socket.send(buffer, port, address, (error) => {
+      if (error) onError(error);
+    });
+  });
+
+const waitForExit = async (child) => {
+  const timer = setTimeout(() => {
+    child.kill('SIGKILL');
+  }, EXIT_MS);
+  try {
+    const result = await once(child, 'close');
+    return result[0];
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const holdRelay = (ice, opening) => {
+  const started = Promise.withResolvers();
+  ice.openRelay = async (allocation) => {
+    const relay = await allocation.openRelay();
+    started.resolve();
+    await opening.promise;
+    return relay;
+  };
+  return started.promise;
+};
+
+const turnFixture = async (t, connect, options = {}) => {
+  const { allowPrivate = true, release = null } = options;
+  const reservations = await reserveRange(t, 4);
+  const loaded = loadIce({
+    ...turnOptions(),
+    // Without the option the server applies its default private policy.
+    allowPrivatePeers: allowPrivate || undefined,
+    port: 0,
+    listen: '127.0.0.1',
+    relayPorts: reservations.range,
+  });
+  const { ice } = loaded;
+  t.after(async () => {
+    if (release) release();
+    await ice.close();
+  });
+  await ice.listen();
+  const port = ice.ports.udp;
+  const client = await connect(t, port);
+  const peer = await openUdp(t);
+  const auth = clientAuth(ice, 'socket-peer');
+  const exchange = (method, attributes, identity = auth, settings = {}) => {
+    const reply = client.next();
+    client.send(packet(method, attributes, identity, settings), port);
+    return reply;
+  };
+  const allocate = async () => {
+    const reply = await exchange('allocate', [TRANSPORT]);
+    return assertAllocated(reply, auth.key);
+  };
+  await reservations.release();
+  return { ...loaded, client, peer, auth, port, exchange, allocate };
 };
 
 module.exports = {
@@ -208,9 +364,19 @@ module.exports = {
   requestPeer,
   channelNumber,
   channelPacket,
-  closeUdp,
-  closeServer,
+  appendUnsigned,
+  assertAllocated,
+  bindUdp,
   reservePort,
   reserveRange,
+  listenTcp,
+  assertUdpFree,
+  waitUdpFree,
   waitTcpFree,
+  openUdp,
+  openFrames,
+  exchangeUdp,
+  waitForExit,
+  holdRelay,
+  turnFixture,
 };
