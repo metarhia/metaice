@@ -524,6 +524,21 @@ test(
 );
 
 test(
+  'stop does not wait for a socket closed before connection',
+  { timeout: 5000 },
+  async (t) => {
+    const handle = await start({ secret: '' }, threadContext([], 0, 1));
+    const pair = await openTcp(t);
+    const info = connectionInfo(pair.accepted, false);
+    const closed = once(pair.accepted, 'close');
+    pair.accepted.destroy();
+    await closed;
+    handle.connection(pair.accepted, info);
+    await handle.stop();
+  },
+);
+
+test(
   'provider sweep closes an expired relay',
   { timeout: 10000 },
   async (t) => {
