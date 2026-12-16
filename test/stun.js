@@ -122,3 +122,11 @@ test('STUN codec', async (t) => {
     assert.strictEqual(stun.decode(Buffer.alloc(10)), null);
   });
 });
+
+test('parseV6 reads a dotted IPv4 tail', () => {
+  const addresses = ['::ffff:192.0.2.1', '64:ff9b::192.0.2.1'];
+  const groups = ['::ffff:c000:201', '64:ff9b::c000:201'];
+  for (let i = 0; i < addresses.length; i++) {
+    assert.deepEqual(stun.parseV6(addresses[i]), stun.parseV6(groups[i]));
+  }
+});

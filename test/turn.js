@@ -161,6 +161,21 @@ test('private peer policy covers IPv4, IPv6 and mapped addresses', () => {
   assert.equal(isPrivate('2001:4860:4860::8888'), false);
 });
 
+test('Binding reports IPv4 for a dual-stack socket client', async (t) => {
+  const { ice, stun, socket, packets } = fixture(t, {});
+  const remote = { address: '::ffff:192.0.2.1', port: 50000, family: 'IPv6' };
+  await ice.receive(socket, packet('binding', []), remote);
+  const message = stun.decode(packets.at(-1));
+  const { xorMappedAddress } = stun.ATTRIBUTES;
+  const { value } = stun.find(message, xorMappedAddress);
+  const mapped = stun.readAddress(value, message.transactionId);
+  assert.deepEqual(mapped, {
+    family: 'IPv4',
+    address: '192.0.2.1',
+    port: 50000,
+  });
+});
+
 test('UDP allocation replay, ownership, expiry and bounded rate', async (t) => {
   const { ice, config, auth, exchange, socket, packets, logs } = fixture(t);
   const sends = [];
