@@ -208,6 +208,11 @@ test('TCP connection close releases its allocation and relay', async (t) => {
 
 const serverSocket = (ice) => ice.connections.values().next().value.socket;
 
+const bindingWorks = async (client) => {
+  client.send(packet('binding', []));
+  expectCode(await client.next(), 0);
+};
+
 test(
   'TCP relay drops whole packets for a client that does not read',
   { timeout: 10000 },
@@ -293,31 +298,44 @@ test(
   },
 );
 
-test(
-  'TCP idle timeout keeps an allocation and closes after it',
-  { timeout: 10000 },
-  async (t) => {
-    const { ice, client, auth, exchange, allocate } = await fixture(t);
-    const socket = serverSocket(ice);
-    assert.equal(socket.timeout, 30000);
-    await allocate();
-    t.mock.method(socket, 'setTimeout');
-    socket.emit('timeout');
-    assert.equal(socket.destroyed, false);
-    const calls = socket.setTimeout.mock.calls;
-    assert.deepEqual(
-      calls.map((call) => call.arguments[0]),
-      [30000],
-    );
-    const zero = { type: 0x000d, value: Buffer.alloc(4) };
-    expectCode(await exchange('refresh', [zero]), 0, auth.key);
-    assert.equal(ice.allocations.size, 0);
-    socket.emit('timeout');
-    await client.closed;
-    await waitFor(() => ice.connections.size === 0);
-    assert.equal(calls.length, 1);
-  },
-);
+test('TCP deadline is renewed only by an accepted sign-in', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { ice, auth, exchange } = await fixture(t);
+  const socket = serverSocket(ice);
+  t.mock.timers.tick(9000);
+  expectCode(await exchange('refresh', []), 437, auth.key);
+  t.mock.timers.tick(9000);
+  assert.equal(socket.destroyed, false);
+  expectCode(await exchange('binding', [], null), 0);
+  expectCode(await exchange('allocate', [TRANSPORT], null), 401);
+  const stale = { ...auth, nonce: 'invalid' };
+  expectCode(await exchange('allocate', [TRANSPORT], stale), 438, auth.key);
+  t.mock.timers.tick(1000);
+  assert.equal(socket.destroyed, true);
+});
+
+test('TCP allocated connections leave the address limit', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const settings = { connectionsPerAddress: 1 };
+  const f = await fixture(t, { settings });
+  const { ice, auth, exchange, allocate } = f;
+  const socket = serverSocket(ice);
+  await allocate();
+  assert.equal(ice.addresses.size, 0);
+  t.mock.timers.tick(30000);
+  assert.equal(socket.destroyed, false);
+  const second = await stream(t, ice.ports.tcp);
+  await bindingWorks(second);
+  const third = await stream(t, ice.ports.tcp);
+  await third.closed;
+  assert.equal(ice.admitted, 2);
+  const zero = { type: 0x000d, value: Buffer.alloc(4) };
+  expectCode(await exchange('refresh', [zero]), 0, auth.key);
+  assert.equal(ice.addresses.get('127.0.0.1'), 2);
+  t.mock.timers.tick(10000);
+  assert.equal(socket.destroyed, true);
+  await second.closed;
+});
 
 test(
   'TCP frame of unknown kind closes the connection',
@@ -333,11 +351,6 @@ test(
     assert.equal(ice.allocations.size, 0);
   },
 );
-
-const bindingWorks = async (client) => {
-  client.send(packet('binding', []));
-  expectCode(await client.next(), 0);
-};
 
 test('TCP connections are limited per address and in total', async (t) => {
   const listen = async (options) => {
@@ -357,6 +370,7 @@ test('TCP connections are limited per address and in total', async (t) => {
   const fourth = await stream(t, perAddress.ports.tcp);
   for (const client of [second, fourth]) await bindingWorks(client);
   const total = await listen({ maxConnections: 2 });
+  assert.equal(total.options.connectionsPerAddress, 32);
   const fifth = await stream(t, total.ports.tcp);
   const sixth = await stream(t, total.ports.tcp);
   const seventh = await stream(t, total.ports.tcp);
@@ -438,6 +452,7 @@ test(
     client.send(packet('allocate', [TRANSPORT], auth));
     const success = await client.next();
     const relay = assertAllocated(success, auth.key);
+    assert.equal(ice.addresses.size, 0);
     const binding = requestPeer(peer.port, [channelNumber(0x4000)]);
     client.send(packet('channelBind', binding.attributes, auth, binding));
     expectCode(await client.next(), 0, auth.key);
@@ -598,4 +613,32 @@ test(handshakeTitle, async (t) => {
   t.after(() => replacement.close());
   await replacement.listen();
   await replacement.close();
+});
+
+test('TLS handshake has a fixed deadline', { timeout: 10000 }, async (t) => {
+  const createServer = tls.createServer;
+  const deadlines = [];
+  t.mock.method(tls, 'createServer', (options) => {
+    deadlines.push(options.handshakeTimeout);
+    return createServer({ ...options, handshakeTimeout: 100 });
+  });
+  const reserved = await reserveTcp(t);
+  await reserved.release();
+  const { ice } = loadIce({
+    port: 0,
+    listen: '127.0.0.1',
+    tlsPort: reserved.port,
+    tls: TLS_PATHS,
+  });
+  t.after(() => ice.close());
+  await ice.listen();
+  assert.deepEqual(deadlines, [5000]);
+  const client = await stream(t, ice.ports.tls);
+  // Bytes of an unfinished handshake do not move the deadline
+  const trickle = setInterval(() => client.send(Buffer.from([22])), 20);
+  t.after(() => clearInterval(trickle));
+  await client.closed;
+  clearInterval(trickle);
+  await waitFor(() => ice.admitted === 0 && ice.handshakes.size === 0);
+  assert.equal(ice.addresses.size, 0);
 });

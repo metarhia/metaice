@@ -20,15 +20,21 @@
   listens and returns `{ stop }`.
 - Add TURN over TCP and TLS with stream framing, padded ChannelData,
   allocation removal when the connection closes, and PEM certificates.
-  Close idle and misframed connections, bound the data queued for a
-  client that does not read, and limit connections in total and per
-  address with `maxConnections` and `connectionsPerAddress`.
+  Close misframed connections, bound the data queued for a client that
+  does not read, and limit connections in total with `maxConnections`.
+  A connection without an allocation closes 10 seconds after it opens or
+  after its latest request with valid credentials, whatever it sends, and
+  a TLS handshake must finish within 5 seconds. `connectionsPerAddress`
+  bounds connections without an allocation and defaults to 32.
 - Add a Chrome relay test: a data channel and selected relay candidates
   over TURN UDP, then TCP.
 - Add authenticated UDP TURN allocations, permissions, channels, Send/Data
   indications, refresh, Allocate retransmissions, expiry, quotas and rate
   limits. The private address policy is checked when a permission is
-  granted, and server options are frozen.
+  granted, and server options are frozen. CreatePermission and ChannelBind
+  share the limit of 1024 peer IPs for an allocation. Relays refuse the
+  listen and relay address of the server with its `port` or `tlsPort`, and
+  keep relay ports of other allocations reachable.
 - Add TURN REST credentials, stateless address-bound nonces, browser ICE
   server lists and TypeScript helper and server option declarations.
 - Track pending relay opens and already-closing allocations through awaited
@@ -38,10 +44,12 @@
 
 - Add `IceServer` with owned UDP4, UDP6, and TCP listeners, STUN Binding,
   shared ephemeral ports, bind failure cleanup, idempotent shutdown, and
-  TypeScript declarations.
+  TypeScript declarations. Messages with more than 64 attributes are
+  dropped, and a `420` response is never larger than its UDP request.
 - Add Binding tests for addresses, unknown attributes, TCP framing, live
   connection cleanup, and listener port reuse.
 - Add the STUN codec with message types, ordered attributes, IPv4 and IPv6
   XOR addresses, MESSAGE-INTEGRITY, FINGERPRINT, and long-term keys.
+  `decode(buffer, maxAttributes)` can bound the number of attributes.
 - Add TypeScript declarations, RFC 5769 vector tests, and package tooling
   for Node.js 22 and later.

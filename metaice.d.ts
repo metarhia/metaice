@@ -74,7 +74,7 @@ interface StunCodec {
   methodOf(type: number): number;
   classOf(type: number): StunKind;
   isStun(buffer: Buffer): boolean;
-  decode(buffer: Buffer): StunMessage | null;
+  decode(buffer: Buffer, maxAttributes?: number): StunMessage | null;
   find(message: StunMessage, type: number): StunDecodedAttribute | undefined;
   attribute(type: number, value: Buffer): Buffer;
   header(type: number, length: number, transactionId: Buffer): Buffer;
@@ -123,6 +123,7 @@ interface IceServerOptions {
   relayBitrate?: number;
   allowPrivatePeers?: boolean;
   maxConnections?: number;
+  /** Connections without an allocation from one IPv4 address or IPv6 /64. */
   connectionsPerAddress?: number;
   realm?: string;
   software?: string;
