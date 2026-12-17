@@ -112,7 +112,8 @@ interface IceServerOptions {
   tlsPort?: number;
   tls?: { key: string; cert: string } | null;
   publicAddress?: string;
-  relayPorts?: [number, number];
+  /** UDP relay ports must be integers with `1 <= first <= last <= 65535`. */
+  relayPorts?: [first: number, last: number];
   secret?: string;
   credentialTtl?: number;
   allocationsPerPeer?: number;
@@ -207,6 +208,7 @@ declare const protocols: readonly ['stun.turn', 'stun.nat-discovery'];
 
 interface CredentialsOptions {
   secret: string;
+  /** 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `_` and `-`. */
   peer: string;
   credentialTtl?: number;
   now?: number;
@@ -223,6 +225,10 @@ interface IceServersOptions {
   port?: number;
   tlsPort?: number;
   secret?: string;
+  /**
+   * 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `_` and `-`.
+   * Omit or use an empty string for STUN only.
+   */
   peer?: string;
   credentialTtl?: number;
   now?: number;
