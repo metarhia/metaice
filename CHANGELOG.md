@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Export `isPrivate(address)`, the private address policy of relay peers,
-  from the package and its typings.
+  from the package and its typings. It refuses IPv6 forms of private IPv4
+  addresses and checks the IPv4 address inside the NAT64 prefix.
 - Add an impress provider: `start` with `context.thread` returns
   `{ connection, datagram, stop }` without binding, slices relay ports,
   honors `context.protocols`, and sweeps allocations while TURN is on.
@@ -14,16 +15,21 @@
   listens and returns `{ stop }`.
 - Add TURN over TCP and TLS with stream framing, padded ChannelData,
   allocation removal when the connection closes, and PEM certificates.
+  Close idle and misframed connections, bound the data queued for a
+  client that does not read, and limit connections in total and per
+  address with `maxConnections` and `connectionsPerAddress`.
 - Add a Chrome relay test: a data channel and selected relay candidates
   over TURN UDP, then TCP.
 - Add authenticated UDP TURN allocations, permissions, channels, Send/Data
-  indications, refresh, replay protection, expiry, quotas and rate limits.
+  indications, refresh, Allocate retransmissions, expiry, quotas and rate
+  limits. The private address policy is checked when a permission is
+  granted, and server options are frozen.
 - Add TURN REST credentials, stateless address-bound nonces, browser ICE
   server lists and TypeScript helper and server option declarations.
 - Track pending relay opens and already-closing allocations through awaited
   shutdown and listener failures; report live allocation stats and safe logs.
 - Port TURN security and UDP relay tests with selected free relay ranges,
-  and add credential, replay collision and shutdown race regressions.
+  and add credential, Allocate replay and shutdown race regressions.
 
 - Add `IceServer` with owned UDP4, UDP6, and TCP listeners, STUN Binding,
   shared ephemeral ports, bind failure cleanup, idempotent shutdown, and

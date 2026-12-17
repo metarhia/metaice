@@ -318,7 +318,7 @@ const holdRelay = (ice, opening) => {
 };
 
 const turnFixture = async (t, connect, options = {}) => {
-  const { allowPrivate = true, release = null } = options;
+  const { allowPrivate = true, release = null, settings = {} } = options;
   const reservations = await reserveRange(t, 4);
   const loaded = loadIce({
     ...turnOptions(),
@@ -327,6 +327,7 @@ const turnFixture = async (t, connect, options = {}) => {
     port: 0,
     listen: '127.0.0.1',
     relayPorts: reservations.range,
+    ...settings,
   });
   const { ice } = loaded;
   t.after(async () => {
