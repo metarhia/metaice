@@ -240,6 +240,14 @@ test('relay slices follow index and count', () => {
   assert.throws(() => relaySlice([1000, 1004], 0, 0), { message: SLICE_ERROR });
 });
 
+test('relay slices require a valid range before splitting it', () => {
+  assert.deepEqual(relaySlice([1, 1], 0, 1), [1, 1]);
+  assert.throws(() => relaySlice([0, 0], 0, 1), /relayPorts/);
+  assert.throws(() => relaySlice([0, 3], 1, 2), /relayPorts/);
+  assert.throws(() => relaySlice([1, 65536], 0, 2), /relayPorts/);
+  assert.throws(() => relaySlice([1, 2.5], 0, 1), /relayPorts/);
+});
+
 test('provider refuses a thread count above the relay range', async () => {
   const relayPorts = [49160, 49359];
   const options = { relayPorts, secret: 'kept' };

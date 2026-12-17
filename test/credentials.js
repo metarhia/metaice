@@ -30,6 +30,15 @@ test('REST credentials use expiry, peer and the configured TTL', () => {
   assert.notEqual(other.credential, result.credential);
 });
 
+test('REST credentials reject invalid peers', () => {
+  const secret = crypto.randomBytes(32).toString('hex');
+  const invalid = ['team.7', '', 'a:b', 'a b', 'é', 'a'.repeat(129), 7, null];
+  for (const peer of invalid) {
+    assert.throws(() => credentials({ secret, peer }), /peer/);
+  }
+  assert.throws(() => credentials({ secret }), /peer/);
+});
+
 test('nonces are stateless, address bound and valid for ten minutes', () => {
   const secret = crypto.randomBytes(32).toString('hex');
   const nonce = createNonce(secret, ADDRESS, NOW);
@@ -67,6 +76,7 @@ test('ICE list advertises STUN and gates TURN on secret and peer', () => {
   const stun = { urls: ['stun:turn.example.com:3478'] };
   assert.deepEqual(iceServers(base), [stun]);
   assert.deepEqual(iceServers({ ...base, secret, peer: '' }), [stun]);
+  assert.throws(() => iceServers({ ...base, secret, peer: 'team.7' }), /peer/);
   const options = { ...base, secret, credentialTtl: 3600 };
   const identity = credentials(options);
   assert.deepEqual(iceServers(options), [

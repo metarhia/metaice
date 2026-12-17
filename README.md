@@ -112,6 +112,9 @@ which RFC 8656 tells the client to treat as success.
 | `tlsPort`               | `0`                  | TURN over TLS; zero disables it                                                             |
 | `tls`                   | `null`               | `{ key, cert }` PEM paths relative to the working directory; required with `tlsPort`        |
 
+`relayPorts` must be a pair of integers `[first, last]` with
+`1 <= first <= last <= 65535`. The constructor throws for an invalid range.
+
 `host` and `external` from application options are ignored. The server
 keeps a frozen copy of its options; create a new server to change them.
 
@@ -218,8 +221,9 @@ Without `stun.turn` in `context.protocols`, the handler answers Binding
 and does not allocate. Each thread receives a contiguous slice of
 `relayPorts` (default `[49160, 49359]`, 200 ports). Two threads receive
 `[49160, 49259]` and `[49260, 49359]`. The first threads receive one extra
-port when the count does not divide the range. A count above the number of
-ports throws. The sweep timer runs while TURN is on.
+port when the count does not divide the range. Before splitting the range,
+`start` rejects an invalid range or a thread count above the number of
+ports. The sweep timer runs while TURN is on.
 
 Without `context.thread`, `start` keeps the CLI behavior: it calls
 `listen()`, logs `server.ports`, and returns `{ stop }`.
@@ -247,9 +251,13 @@ seconds. `credentialTtl` defaults to 86400 seconds; `now` defaults to
 `Date.now()` in milliseconds. Issue credentials in a trusted application
 and pass only the returned username and credential to the browser.
 
+`peer` must be a string of 1 to 128 characters from `A-Z`, `a-z`, `0-9`,
+`_` and `-`. `credentials` throws for any other value.
+
 `iceServers({ name, port, tlsPort, secret, peer, credentialTtl, now })`
-always returns a STUN entry. With both `secret` and `peer` it adds TURN
-UDP and TCP URLs and credentials. A nonzero `tlsPort` also adds a `turns:`
+returns only a STUN entry when `secret` or `peer` is missing or empty.
+With both set, it adds a TURN entry with UDP and TCP URLs and credentials,
+or throws if `peer` is invalid. A nonzero `tlsPort` also adds a `turns:`
 TCP URL. `port` defaults to 3478 and `tlsPort` to zero. Use a DNS name,
 IPv4 address, or bracketed IPv6 address as `name`. The application chooses
 the name and appends any external ICE entries. Only advertise transports

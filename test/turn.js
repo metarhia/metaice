@@ -56,6 +56,36 @@ test('TURN defaults and options keep STUN independent', async (t) => {
   assert.equal(loaded.config.allowPrivatePeers, false);
 });
 
+test('TURN validates relay ports when the server is created', () => {
+  const invalid = [
+    [0, 0],
+    [-1, 2],
+    [2, 1],
+    [1, 65536],
+    [1.5, 2],
+    [1, 2.5],
+    ['1', 2],
+    [1],
+    [1, 2, 3],
+    null,
+  ];
+  for (const relayPorts of invalid) {
+    assert.throws(() => loadIce({ relayPorts }), /relayPorts/);
+  }
+  const relayPorts = [1, 65535];
+  const { config } = loadIce({ port: 0, relayPorts });
+  assert.equal(config.port, 0);
+  assert.deepEqual(config.relayPorts, relayPorts);
+});
+
+test('TURN authenticates peers of 1 and 128 characters', async (t) => {
+  const { ice, exchange } = fixture(t);
+  for (const peer of ['a', 'Az0_-'.padEnd(128, 'x')]) {
+    const auth = clientAuth(ice, peer);
+    expectCode(await exchange('refresh', [], auth), 437, auth.key);
+  }
+});
+
 test('TURN authentication rejects invalid identities and nonces', async (t) => {
   const { ice, auth, exchange, config } = fixture(t);
   assert.equal(codeOf(await exchange('allocate', [], null)), 401);

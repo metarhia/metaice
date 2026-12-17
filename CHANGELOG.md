@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `credentials` and `iceServers` reject invalid peers when issuing TURN
+  credentials. Peers must contain 1 to 128 characters from `A-Z`, `a-z`,
+  `0-9`, `_` and `-`.
+- `IceServer` and `start` require two integers for `relayPorts` with
+  `1 <= first <= last <= 65535`. Listener `port: 0` selects a free port.
 - Export `isPrivate(address)`, the private address policy of relay peers,
   from the package and its typings. It refuses IPv6 forms of private IPv4
   addresses and checks the IPv4 address inside the NAT64 prefix.
