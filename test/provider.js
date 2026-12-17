@@ -493,6 +493,35 @@ test(
 );
 
 test(
+  'provider refuses connections over the limit per address',
+  { timeout: 10000 },
+  async (t) => {
+    const reserved = await reserveRange(t, 1);
+    const extra = { connectionsPerAddress: 1 };
+    const options = providerOptions(reserved.range, extra);
+    const handle = await start(options, threadContext([], 0, 1));
+    t.after(() => handle.stop());
+    await reserved.release();
+    const admitted = await openTcp(t);
+    const refused = await openTcp(t);
+    const first = connectionInfo(admitted.accepted, false);
+    handle.connection(admitted.accepted, first);
+    const closed = once(refused.client, 'close');
+    const second = connectionInfo(refused.accepted, false);
+    handle.connection(refused.accepted, second);
+    await closed;
+    const link = {
+      deliver: (buffer) => admitted.client.write(buffer),
+      next: admitted.next,
+      localPort: admitted.port,
+    };
+    const binding = await sendRequest(link, 'binding', [], null);
+    assertBinding(binding, admitted.port);
+    await handle.stop();
+  },
+);
+
+test(
   'stop closes relays and a second stop is safe',
   { timeout: 10000 },
   async (t) => {

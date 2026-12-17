@@ -121,6 +121,8 @@ interface IceServerOptions {
   channelLifetime?: number;
   relayBitrate?: number;
   allowPrivatePeers?: boolean;
+  maxConnections?: number;
+  connectionsPerAddress?: number;
   realm?: string;
   software?: string;
   console?: IceServerConsole;

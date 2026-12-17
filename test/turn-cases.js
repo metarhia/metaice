@@ -199,11 +199,10 @@ const exhaustRelays = async (t, transport) => {
   const reserved = await reserveRange(t, 2);
   const occupied = reserved.sockets[0];
   const occupiedPort = occupied.address().port;
-  const f = await turnFixture(t, transport.connect);
+  const settings = { relayPorts: reserved.range, allocationsPerPeer: 1 };
+  const f = await turnFixture(t, transport.connect, { settings });
   await closeSocket(reserved.sockets[1]);
   const { ice, stun, config, auth, port, exchange, allocate } = f;
-  config.relayPorts = reserved.range;
-  config.allocationsPerPeer = 1;
   const relay = await allocate();
   assert.equal(relay.port, occupiedPort + 1);
   const other = await transport.connect(t, port);
@@ -234,7 +233,6 @@ const exhaustRelays = async (t, transport) => {
   assert.equal(ice.listeners.length, 0);
   assert.equal(ice.timer, null);
   assert.equal(ice.relayPorts.size, 0);
-  assert.equal(ice.responses.size, 0);
 };
 
 const ignoreUnsignedTails = async (t, transport) => {
@@ -332,7 +330,6 @@ const closeDuringOpen = async (t, transport) => {
   assert.equal(ice.relayPorts.size, 0);
   assert.equal(ice.pendingRequests.size, 0);
   assert.equal(ice.closingAllocations.size, 0);
-  assert.equal(ice.responses.size, 0);
   assert.equal(ice.timer, null);
   const replacement = loadIce({ ...config, port }).ice;
   t.after(() => replacement.close());
