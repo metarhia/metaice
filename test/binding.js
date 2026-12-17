@@ -62,6 +62,7 @@ const checkResponse = (buffer, packet, local, software = 'metaice') => {
 };
 
 const checkUnknownResponse = (buffer, packet) => {
+  assert.ok(buffer.length <= packet.length);
   const message = stun.decode(buffer);
   assert.ok(message);
   assert.strictEqual(message.method, stun.METHODS.binding);
@@ -241,6 +242,37 @@ test('STUN Binding server', { timeout: 30000 }, async (t) => {
     const packet = request([{ type: 0xaaaa, value: Buffer.from([1]) }]);
     const buffer = await exchangeUdp(socket, server.ports.udp, packet);
     checkResponse(buffer, packet, socket.address(), 'custom-stun');
+  });
+
+  await t.test('Binding bounds attributes and the size of 420', async (t) => {
+    const server = createServer(t);
+    const replies = [];
+    server.write = (client, packet) => replies.push(packet);
+    const remote = { address: '127.0.0.1', port: 50000 };
+    const socket = { address: () => remote };
+    const udp = { socket, transport: 'udp' };
+    const tcp = { socket, transport: 'tcp', id: 'tcp' };
+    const value = Buffer.alloc(0);
+    const attributes = [];
+    for (let i = 0; i < 16000; i++) attributes.push({ type: 0x100 + i, value });
+    // FINGERPRINT adds one: 64 attributes are answered, 65 are dropped
+    const bounded = request(attributes.slice(0, 63));
+    const dropped = [request(attributes.slice(0, 64)), request(attributes)];
+    const small = request(attributes.slice(0, 1));
+    for (const packet of dropped) await server.receive(udp, packet, remote);
+    await server.receive(udp, small, remote);
+    assert.strictEqual(replies.length, 0);
+    await server.receive(udp, bounded, remote);
+    await server.receive(tcp, small, remote);
+    assert.strictEqual(replies.length, 2);
+    const listed = (reply) => {
+      helpers.expectCode(reply, 420);
+      const message = stun.decode(reply);
+      return stun.find(message, stun.ATTRIBUTES.unknownAttributes).value;
+    };
+    assert.strictEqual(listed(replies[0]).length, 126);
+    assert.ok(replies[0].length <= Math.min(bounded.length, 192));
+    assert.strictEqual(listed(replies[1]).readUInt16BE(0), 0x100);
   });
 
   await t.test(

@@ -123,6 +123,20 @@ test('STUN codec', async (t) => {
   });
 });
 
+test('decode refuses more attributes than its bound', () => {
+  const value = Buffer.alloc(0);
+  const attributes = [
+    { type: 0x0002, value },
+    { type: 0x0004, value },
+  ];
+  const type = stun.typeOf(stun.METHODS.binding, 'request');
+  const transactionId = crypto.randomBytes(12);
+  const packet = stun.encode({ type, transactionId, attributes });
+  assert.strictEqual(stun.decode(packet, 2).attributes.length, 2);
+  assert.strictEqual(stun.decode(packet, 1), null);
+  assert.strictEqual(stun.decode(packet).attributes.length, 2);
+});
+
 test('parseV6 reads a dotted IPv4 tail', () => {
   const addresses = ['::ffff:192.0.2.1', '64:ff9b::192.0.2.1'];
   const groups = ['::ffff:c000:201', '64:ff9b::c000:201'];
