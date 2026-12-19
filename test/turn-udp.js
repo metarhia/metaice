@@ -108,7 +108,7 @@ test(
     assert.equal(ice.relayPorts.size, 0);
     assert.equal(ice.pendingRequests.size, 0);
     await assertUdpFree(relayPort);
-    const replacement = loadIce({ port }).ice;
+    const replacement = loadIce({ port, listen: ice.options.listen }).ice;
     t.after(() => replacement.close());
     await replacement.listen();
     await replacement.close();

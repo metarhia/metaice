@@ -59,7 +59,16 @@ const stream = async (t, port, tlsOptions = null) => {
   return { socket, next, send, port: socket.localPort, closed, close, errors };
 };
 
-const fixture = (t, options) => turnFixture(t, stream, options);
+const fixture = async (t, options) => {
+  const result = await turnFixture(t, stream, options);
+  const { ice } = result;
+  // The client's connect event can precede the server's connection event.
+  if (ice.connections.size === 0) {
+    const tcp = ice.listeners.find((item) => item.transport === 'tcp');
+    await once(tcp.socket, 'connection', { signal: AbortSignal.timeout(5000) });
+  }
+  return result;
+};
 
 testTransport({ name: 'TCP', connect: stream, isStream: true });
 
@@ -513,7 +522,7 @@ test(
       assert.equal(ice.listeners.length, 0);
       assert.equal(ice.connections.size, 0);
       await ice.close();
-      const replacement = loadIce({ port }).ice;
+      const replacement = loadIce({ port, listen: ice.options.listen }).ice;
       t.after(() => replacement.close());
       await replacement.listen();
       await replacement.close();
@@ -576,7 +585,7 @@ test(
     assert.equal(ice.connections.size, 0);
     assert.equal(ice.pendingRequests.size, 0);
     await assertUdpFree(relayPort);
-    const replacement = loadIce({ port }).ice;
+    const replacement = loadIce({ port, listen: ice.options.listen }).ice;
     t.after(() => replacement.close());
     await replacement.listen();
     await replacement.close();
