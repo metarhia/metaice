@@ -34,38 +34,6 @@ const TLS = {
   accepted: 'secureConnection',
 };
 
-const reserveExact = async (ports) => {
-  const sockets = [];
-  try {
-    for (let i = 0; i < ports.length; i++) {
-      sockets.push(await reservePort(ports[i]));
-    }
-    return sockets;
-  } catch (error) {
-    await Promise.all(sockets.map(closeSocket));
-    throw error;
-  }
-};
-
-const findHalves = async (t) => {
-  const hint = await reservePort(0);
-  const hintPort = hint.address().port;
-  await closeSocket(hint);
-  for (let attempt = 0; attempt < 40; attempt++) {
-    const startPort = hintPort + attempt;
-    if (startPort + 199 > 65535) break;
-    try {
-      const sockets = await reserveExact([startPort, startPort + 100]);
-      const release = () => Promise.all(sockets.map(closeSocket));
-      t.after(release);
-      return { sockets, release, range: [startPort, startPort + 199] };
-    } catch (error) {
-      if (error.code !== 'EADDRINUSE') throw error;
-    }
-  }
-  throw new Error('No 200-port relay window available');
-};
-
 const threadContext = (logs, index, count, protocols) => {
   const console = createLogger(logs);
   const mode = 'test';
@@ -371,7 +339,7 @@ test(
   'provider relay ports are sliced across threads',
   { timeout: 15000 },
   async (t) => {
-    const halves = await findHalves(t);
+    const halves = await reserveRange(t, 200, 100);
     const leftSocket = halves.sockets[0];
     const rightSocket = halves.sockets[1];
     const logs = [];
