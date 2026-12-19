@@ -147,28 +147,26 @@ const reservePort = async (port) => {
   }
 };
 
-const reserveRange = async (t, count) => {
+// Reserve the first port of each slice. An OS-assigned port can be too
+// close to 65535 to fit the whole range.
+const reserveRange = async (t, count, step = 1) => {
+  const lastStart = 65536 - count;
   for (let attempt = 0; attempt < 100; attempt++) {
-    const first = await reservePort(0);
-    const port = first.address().port;
-    const sockets = [first];
+    const port = crypto.randomInt(49152, lastStart + 1);
+    const sockets = [];
     const release = () => Promise.all(sockets.map(closeSocket));
-    if (port + count > 65536) {
-      await release();
-      continue;
-    }
     try {
-      for (let i = 1; i < count; i++) {
+      for (let i = 0; i < count; i += step) {
         sockets.push(await reservePort(port + i));
       }
       t.after(release);
       return { sockets, release, range: [port, port + count - 1] };
     } catch (error) {
       await release();
-      if (error.code !== 'EADDRINUSE') throw error;
+      if (error.code !== 'EADDRINUSE' && error.code !== 'EACCES') throw error;
     }
   }
-  throw new Error('No contiguous UDP relay range available');
+  throw new Error('No UDP relay range available');
 };
 
 const listenTcp = async (port = 0) => {
@@ -318,7 +316,7 @@ const holdRelay = (ice, opening) => {
 };
 
 const turnFixture = async (t, connect, options = {}) => {
-  const { allowPrivate = true, release = null } = options;
+  const { allowPrivate = true, release = null, settings = {} } = options;
   const reservations = await reserveRange(t, 4);
   const loaded = loadIce({
     ...turnOptions(),
@@ -327,6 +325,7 @@ const turnFixture = async (t, connect, options = {}) => {
     port: 0,
     listen: '127.0.0.1',
     relayPorts: reservations.range,
+    ...settings,
   });
   const { ice } = loaded;
   t.after(async () => {

@@ -30,6 +30,15 @@ test('REST credentials use expiry, peer and the configured TTL', () => {
   assert.notEqual(other.credential, result.credential);
 });
 
+test('REST credentials reject invalid peers', () => {
+  const secret = crypto.randomBytes(32).toString('hex');
+  const invalid = ['team.7', '', 'a:b', 'a b', 'é', 'a'.repeat(129), 7, null];
+  for (const peer of invalid) {
+    assert.throws(() => credentials({ secret, peer }), /peer/);
+  }
+  assert.throws(() => credentials({ secret }), /peer/);
+});
+
 test('nonces are stateless, address bound and valid for ten minutes', () => {
   const secret = crypto.randomBytes(32).toString('hex');
   const nonce = createNonce(secret, ADDRESS, NOW);
@@ -45,10 +54,20 @@ test('nonces are stateless, address bound and valid for ten minutes', () => {
   assert.equal(checkNonce(secret, forged, ADDRESS, NOW), false);
   assert.equal(checkNonce(secret, null, ADDRESS, NOW), false);
   assert.equal(checkNonce(secret, 'a'.repeat(257), ADDRESS, NOW), false);
-  const text = Buffer.from(nonce, 'base64url').toString();
-  const changed = `${text.slice(0, -1)}${text.endsWith('0') ? '1' : '0'}`;
-  const tampered = Buffer.from(changed).toString('base64url');
-  assert.equal(checkNonce(secret, tampered, ADDRESS, NOW), false);
+  assert.equal(nonce.length, 27);
+  const bytes = Buffer.from(nonce, 'base64url');
+  assert.equal(bytes.length, 20);
+  assert.equal(bytes.readUInt32BE(0), Math.floor(NOW / 1000));
+  for (const index of [0, 3, 4, 19]) {
+    const tampered = Buffer.from(bytes);
+    tampered[index] ^= 1;
+    const value = tampered.toString('base64url');
+    assert.equal(checkNonce(secret, value, ADDRESS, NOW), false);
+  }
+  const short = bytes.subarray(0, 19).toString('base64url');
+  assert.equal(checkNonce(secret, short, ADDRESS, NOW), false);
+  const long = Buffer.concat([bytes, Buffer.alloc(1)]).toString('base64url');
+  assert.equal(checkNonce(secret, long, ADDRESS, NOW), false);
 });
 
 test('ICE list advertises STUN and gates TURN on secret and peer', () => {
@@ -57,6 +76,7 @@ test('ICE list advertises STUN and gates TURN on secret and peer', () => {
   const stun = { urls: ['stun:turn.example.com:3478'] };
   assert.deepEqual(iceServers(base), [stun]);
   assert.deepEqual(iceServers({ ...base, secret, peer: '' }), [stun]);
+  assert.throws(() => iceServers({ ...base, secret, peer: 'team.7' }), /peer/);
   const options = { ...base, secret, credentialTtl: 3600 };
   const identity = credentials(options);
   assert.deepEqual(iceServers(options), [

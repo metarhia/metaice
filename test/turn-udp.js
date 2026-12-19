@@ -15,7 +15,7 @@ const { holdRelay, turnFixture } = helpers;
 testTransport({ name: 'UDP', connect: openUdp, isStream: false });
 
 test(
-  'UDP pending replay shares a relay and drops collisions',
+  'UDP pending replay shares a relay and the first response',
   { timeout: 10000 },
   async (t) => {
     const opening = Promise.withResolvers();
@@ -46,16 +46,18 @@ test(
     client.send(request, port);
     await started.promise;
     client.send(request, port);
-    const collision = packet('allocate', [], auth, { transactionId });
-    client.send(collision, port);
+    const sameId = packet('allocate', [], auth, { transactionId });
+    client.send(sameId, port);
     await arrived.promise;
     assert.equal(binds, 1);
     assert.equal(ice.allocations.size, 1);
     opening.resolve();
     const first = await client.next();
     const repeated = await client.next();
+    const reused = await client.next();
     expectCode(first, 0, auth.key);
     assert.deepEqual(repeated, first);
+    assert.deepEqual(reused, first);
     await assert.rejects(client.next(100), /timeout/);
   },
 );
@@ -106,7 +108,7 @@ test(
     assert.equal(ice.relayPorts.size, 0);
     assert.equal(ice.pendingRequests.size, 0);
     await assertUdpFree(relayPort);
-    const replacement = loadIce({ port }).ice;
+    const replacement = loadIce({ port, listen: ice.options.listen }).ice;
     t.after(() => replacement.close());
     await replacement.listen();
     await replacement.close();

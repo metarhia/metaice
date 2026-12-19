@@ -34,38 +34,6 @@ const TLS = {
   accepted: 'secureConnection',
 };
 
-const reserveExact = async (ports) => {
-  const sockets = [];
-  try {
-    for (let i = 0; i < ports.length; i++) {
-      sockets.push(await reservePort(ports[i]));
-    }
-    return sockets;
-  } catch (error) {
-    await Promise.all(sockets.map(closeSocket));
-    throw error;
-  }
-};
-
-const findHalves = async (t) => {
-  const hint = await reservePort(0);
-  const hintPort = hint.address().port;
-  await closeSocket(hint);
-  for (let attempt = 0; attempt < 40; attempt++) {
-    const startPort = hintPort + attempt;
-    if (startPort + 199 > 65535) break;
-    try {
-      const sockets = await reserveExact([startPort, startPort + 100]);
-      const release = () => Promise.all(sockets.map(closeSocket));
-      t.after(release);
-      return { sockets, release, range: [startPort, startPort + 199] };
-    } catch (error) {
-      if (error.code !== 'EADDRINUSE') throw error;
-    }
-  }
-  throw new Error('No 200-port relay window available');
-};
-
 const threadContext = (logs, index, count, protocols) => {
   const console = createLogger(logs);
   const mode = 'test';
@@ -240,6 +208,14 @@ test('relay slices follow index and count', () => {
   assert.throws(() => relaySlice([1000, 1004], 0, 0), { message: SLICE_ERROR });
 });
 
+test('relay slices require a valid range before splitting it', () => {
+  assert.deepEqual(relaySlice([1, 1], 0, 1), [1, 1]);
+  assert.throws(() => relaySlice([0, 0], 0, 1), /relayPorts/);
+  assert.throws(() => relaySlice([0, 3], 1, 2), /relayPorts/);
+  assert.throws(() => relaySlice([1, 65536], 0, 2), /relayPorts/);
+  assert.throws(() => relaySlice([1, 2.5], 0, 1), /relayPorts/);
+});
+
 test('provider refuses a thread count above the relay range', async () => {
   const relayPorts = [49160, 49359];
   const options = { relayPorts, secret: 'kept' };
@@ -363,7 +339,7 @@ test(
   'provider relay ports are sliced across threads',
   { timeout: 15000 },
   async (t) => {
-    const halves = await findHalves(t);
+    const halves = await reserveRange(t, 200, 100);
     const leftSocket = halves.sockets[0];
     const rightSocket = halves.sockets[1];
     const logs = [];
@@ -488,6 +464,35 @@ test(
     assert.equal(options.secret, secret);
     assertNoListen(logs);
     await handle.stop();
+    await handle.stop();
+  },
+);
+
+test(
+  'provider refuses connections over the limit per address',
+  { timeout: 10000 },
+  async (t) => {
+    const reserved = await reserveRange(t, 1);
+    const extra = { connectionsPerAddress: 1 };
+    const options = providerOptions(reserved.range, extra);
+    const handle = await start(options, threadContext([], 0, 1));
+    t.after(() => handle.stop());
+    await reserved.release();
+    const admitted = await openTcp(t);
+    const refused = await openTcp(t);
+    const first = connectionInfo(admitted.accepted, false);
+    handle.connection(admitted.accepted, first);
+    const closed = once(refused.client, 'close');
+    const second = connectionInfo(refused.accepted, false);
+    handle.connection(refused.accepted, second);
+    await closed;
+    const link = {
+      deliver: (buffer) => admitted.client.write(buffer),
+      next: admitted.next,
+      localPort: admitted.port,
+    };
+    const binding = await sendRequest(link, 'binding', [], null);
+    assertBinding(binding, admitted.port);
     await handle.stop();
   },
 );

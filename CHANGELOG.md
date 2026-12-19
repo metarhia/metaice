@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+- `credentials` and `iceServers` reject invalid peers when issuing TURN
+  credentials. Peers must contain 1 to 128 characters from `A-Z`, `a-z`,
+  `0-9`, `_` and `-`.
+- `IceServer` and `start` require two integers for `relayPorts` with
+  `1 <= first <= last <= 65535`. Listener `port: 0` selects a free port.
 - Export `isPrivate(address)`, the private address policy of relay peers,
-  from the package and its typings.
+  from the package and its typings. It refuses IPv6 forms of private IPv4
+  addresses and checks the IPv4 address inside the NAT64 prefix.
 - Add an impress provider: `start` with `context.thread` returns
   `{ connection, datagram, stop }` without binding, slices relay ports,
   honors `context.protocols`, and sweeps allocations while TURN is on.
@@ -14,23 +20,36 @@
   listens and returns `{ stop }`.
 - Add TURN over TCP and TLS with stream framing, padded ChannelData,
   allocation removal when the connection closes, and PEM certificates.
+  Close misframed connections, bound the data queued for a client that
+  does not read, and limit connections in total with `maxConnections`.
+  A connection without an allocation closes 10 seconds after it opens or
+  after its latest request with valid credentials, whatever it sends, and
+  a TLS handshake must finish within 5 seconds. `connectionsPerAddress`
+  bounds connections without an allocation and defaults to 32.
 - Add a Chrome relay test: a data channel and selected relay candidates
   over TURN UDP, then TCP.
 - Add authenticated UDP TURN allocations, permissions, channels, Send/Data
-  indications, refresh, replay protection, expiry, quotas and rate limits.
+  indications, refresh, Allocate retransmissions, expiry, quotas and rate
+  limits. The private address policy is checked when a permission is
+  granted, and server options are frozen. CreatePermission and ChannelBind
+  share the limit of 1024 peer IPs for an allocation. Relays refuse the
+  listen and relay address of the server with its `port` or `tlsPort`, and
+  keep relay ports of other allocations reachable.
 - Add TURN REST credentials, stateless address-bound nonces, browser ICE
   server lists and TypeScript helper and server option declarations.
 - Track pending relay opens and already-closing allocations through awaited
   shutdown and listener failures; report live allocation stats and safe logs.
 - Port TURN security and UDP relay tests with selected free relay ranges,
-  and add credential, replay collision and shutdown race regressions.
+  and add credential, Allocate replay and shutdown race regressions.
 
 - Add `IceServer` with owned UDP4, UDP6, and TCP listeners, STUN Binding,
   shared ephemeral ports, bind failure cleanup, idempotent shutdown, and
-  TypeScript declarations.
+  TypeScript declarations. Messages with more than 64 attributes are
+  dropped, and a `420` response is never larger than its UDP request.
 - Add Binding tests for addresses, unknown attributes, TCP framing, live
   connection cleanup, and listener port reuse.
 - Add the STUN codec with message types, ordered attributes, IPv4 and IPv6
   XOR addresses, MESSAGE-INTEGRITY, FINGERPRINT, and long-term keys.
+  `decode(buffer, maxAttributes)` can bound the number of attributes.
 - Add TypeScript declarations, RFC 5769 vector tests, and package tooling
   for Node.js 22 and later.

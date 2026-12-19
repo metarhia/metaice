@@ -8,9 +8,11 @@ const { setImmediate: nextTurn } = require('node:timers/promises');
 const helpers = require('./turn-helpers.js');
 const { credentials, iceServers, isPrivate } = require('../metaice.js');
 const { createNonce } = require('../lib/credentials.js');
+const { addressGroup } = require('../lib/addresses.js');
 
 const { loadIce, turnOptions, clientAuth, packet, codeOf, TRANSPORT } = helpers;
 const { expectCode, peerAttribute, appendUnsigned } = helpers;
+const { channelNumber, channelPacket } = helpers;
 const REMOTE = { address: '127.0.0.1', port: 50000, family: 'IPv4' };
 
 const fixture = (t, options = turnOptions()) => {
@@ -52,6 +54,36 @@ test('TURN defaults and options keep STUN independent', async (t) => {
   );
   const loaded = loadIce({ allowPrivatePeers: false });
   assert.equal(loaded.config.allowPrivatePeers, false);
+});
+
+test('TURN validates relay ports when the server is created', () => {
+  const invalid = [
+    [0, 0],
+    [-1, 2],
+    [2, 1],
+    [1, 65536],
+    [1.5, 2],
+    [1, 2.5],
+    ['1', 2],
+    [1],
+    [1, 2, 3],
+    null,
+  ];
+  for (const relayPorts of invalid) {
+    assert.throws(() => loadIce({ relayPorts }), /relayPorts/);
+  }
+  const relayPorts = [1, 65535];
+  const { config } = loadIce({ port: 0, relayPorts });
+  assert.equal(config.port, 0);
+  assert.deepEqual(config.relayPorts, relayPorts);
+});
+
+test('TURN authenticates peers of 1 and 128 characters', async (t) => {
+  const { ice, exchange } = fixture(t);
+  for (const peer of ['a', 'Az0_-'.padEnd(128, 'x')]) {
+    const auth = clientAuth(ice, peer);
+    expectCode(await exchange('refresh', [], auth), 437, auth.key);
+  }
 });
 
 test('TURN authentication rejects invalid identities and nonces', async (t) => {
@@ -134,7 +166,7 @@ test('only integrity-covered attributes affect TURN state', async (t) => {
   assert.equal(codeOf(packets.at(-1)), 401);
 });
 
-test('private peer policy covers IPv4, IPv6 and mapped addresses', () => {
+test('private peer policy covers IPv4, IPv6 and their IPv6 forms', () => {
   const blocked = [
     '0.0.0.0',
     '0.1.2.3',
@@ -143,22 +175,78 @@ test('private peer policy covers IPv4, IPv6 and mapped addresses', () => {
     '127.0.0.1',
     '169.254.1.1',
     '172.16.2.3',
+    '192.0.0.0',
+    '192.0.0.8',
+    '192.0.0.255',
     '192.168.1.2',
+    '198.18.0.0',
+    '198.19.255.255',
     '224.0.0.1',
     '255.255.255.255',
     '::',
     '::1',
+    '::7f00:1',
+    '::a00:1',
+    '::ffff:ffff',
     'fc00::1',
     'fd00::1',
     'fe80::1',
+    'fec0::1',
+    'feff::1',
     'ff02::1',
     '::ffff:127.0.0.1',
     '::ffff:8.8.8.8',
+    '64:ff9b::a00:1',
+    '64:ff9b::7f00:1',
+    '64:ff9b::10.0.0.1',
+    '64:FF9B::C0A8:1',
+    '64:ff9b:0:0:0:0:a9fe:101',
+    '0064:ff9b::a00:1',
+    '064:FF9B:0::7f00:1',
+    '64:ff9b:1::',
+    '64:ff9b:1:ffff:ffff:ffff:ffff:ffff',
+    '2002::',
+    '2002:7f00:1::',
+    '2002:a00:1::1',
+    '2002:808:808::1',
     'localhost',
+    '',
   ];
-  for (const address of blocked) assert.equal(isPrivate(address), true);
-  assert.equal(isPrivate('8.8.8.8'), false);
-  assert.equal(isPrivate('2001:4860:4860::8888'), false);
+  const allowed = [
+    '8.8.8.8',
+    '191.255.255.255',
+    '192.0.1.0',
+    '192.0.2.1',
+    '198.17.255.255',
+    '198.20.0.0',
+    '198.51.100.1',
+    '2001:4860:4860::8888',
+    '2001:db8::1',
+    '::1:0:0:1',
+    '64:ff9b::808:808',
+    '64:ff9b::8.8.8.8',
+    '0064:FF9B::808:808',
+    '64:ff9b:2::1',
+    '2003::1',
+    'fbff::1',
+    'fe7f::1',
+  ];
+  for (const address of blocked) {
+    assert.equal(isPrivate(address), true, address);
+  }
+  for (const address of allowed) {
+    assert.equal(isPrivate(address), false, address);
+  }
+});
+
+test('connection limits group IPv4 by address and IPv6 by /64', () => {
+  assert.equal(addressGroup('192.0.2.1'), '192.0.2.1');
+  assert.equal(addressGroup('::ffff:192.0.2.1'), '192.0.2.1');
+  assert.notEqual(addressGroup('::ffff:192.0.2.2'), '192.0.2.1');
+  const group = addressGroup('2001:db8:1:2::1');
+  assert.equal(addressGroup('2001:db8:1:2:ffff:ffff:ffff:ffff'), group);
+  assert.equal(addressGroup('2001:DB8:1:2::9'), group);
+  assert.notEqual(addressGroup('2001:db8:1:3::1'), group);
 });
 
 test('Binding reports IPv4 for a dual-stack socket client', async (t) => {
@@ -269,8 +357,6 @@ test('UDP allocation replay, ownership, expiry and bounded rate', async (t) => {
     logs.some((line) => line.includes(auth.nonce)),
     false,
   );
-  ice.sweep(Date.now() + 41000);
-  assert.equal(ice.responses.size, 0);
 });
 
 test('Pending Allocate replay shares one bind and response', async (t) => {
@@ -369,6 +455,150 @@ test('Permissions enforce family, atomicity and integrity', async (t) => {
   await ice.close();
 });
 
+test('a private peer stays refused on every way', async (t) => {
+  const f = fixture(t, turnOptions(false));
+  const { ice, socket, auth, packets, exchange } = f;
+  const sends = [];
+  ice.openRelay = async (allocation) => {
+    allocation.port = 45000;
+    return {
+      close: (done) => done(),
+      send: (data, port, address, done) => {
+        sends.push(address);
+        done(null);
+      },
+    };
+  };
+  expectCode(await exchange('allocate', [TRANSPORT]), 0, auth.key);
+  const allocation = ice.allocations.values().next().value;
+  const privatePeer = { address: '10.0.0.1', port: 9000 };
+  const publicPeer = { address: '198.51.100.1', port: 9000 };
+  const channel = channelNumber(0x4000);
+  const request = (method, address, values = []) => {
+    const transactionId = crypto.randomBytes(12);
+    const peer = peerAttribute(transactionId, 9000, address);
+    const attributes = values.concat([peer]);
+    return exchange(method, attributes, auth, { transactionId });
+  };
+  const send = (address) => {
+    const transactionId = crypto.randomBytes(12);
+    const destination = peerAttribute(transactionId, 9000, address);
+    const data = { type: 0x0013, value: Buffer.from('payload') };
+    const options = { transactionId, kind: 'indication' };
+    const indication = packet('send', [destination, data], null, options);
+    return ice.receive(socket, indication, REMOTE);
+  };
+  const channelData = channelPacket(0x4000, Buffer.from('data'));
+  const relayAll = async (peer) => {
+    await send(peer.address);
+    await ice.receive(socket, channelData, REMOTE);
+    allocation.fromPeer(Buffer.from('reply'), peer);
+  };
+  const permitted = await request('createPermission', privatePeer.address);
+  expectCode(permitted, 403, auth.key);
+  const bound = await request('channelBind', privatePeer.address, [channel]);
+  expectCode(bound, 403, auth.key);
+  assert.equal(allocation.permissions.size, 0);
+  assert.equal(allocation.channels.size, 0);
+  const before = packets.length;
+  await relayAll(privatePeer);
+  await send('::ffff:10.0.0.1');
+  assert.deepEqual(sends, []);
+  assert.equal(packets.length, before);
+  const open = await request('channelBind', publicPeer.address, [channel]);
+  expectCode(open, 0, auth.key);
+  const opened = packets.length;
+  await relayAll(publicPeer);
+  assert.deepEqual(sends, [publicPeer.address, publicPeer.address]);
+  assert.equal(packets.length, opened + 1);
+  allocation.permissions.set(publicPeer.address, Date.now() - 1);
+  await relayAll(publicPeer);
+  assert.equal(sends.length, 2);
+  assert.equal(packets.length, opened + 1);
+  assert.throws(() => {
+    ice.options.allowPrivatePeers = true;
+  }, TypeError);
+  assert.equal(ice.options.allowPrivatePeers, false);
+});
+
+test('ChannelBind counts the permissions it adds', async (t) => {
+  const { ice, auth, exchange } = fixture(t, turnOptions(false));
+  ice.openRelay = async (allocation) => {
+    allocation.port = 45000;
+    return { close: (done) => done() };
+  };
+  await exchange('allocate', [TRANSPORT]);
+  const allocation = ice.allocations.values().next().value;
+  const expires = Date.now() + 60000;
+  for (let i = 0; i < 1024; i++) {
+    const address = `198.51.${Math.floor(i / 256)}.${i % 256}`;
+    allocation.permissions.set(address, expires);
+  }
+  const bind = (number, address) => {
+    const transactionId = crypto.randomBytes(12);
+    const peer = peerAttribute(transactionId, 9000, address);
+    const values = [channelNumber(number), peer];
+    return exchange('channelBind', values, auth, { transactionId });
+  };
+  expectCode(await bind(0x4000, '203.0.113.1'), 508, auth.key);
+  assert.equal(allocation.permissions.size, 1024);
+  assert.equal(allocation.channels.size, 0);
+  expectCode(await bind(0x4000, '198.51.0.1'), 0, auth.key);
+  assert.equal(allocation.permissions.size, 1024);
+});
+
+test('relays refuse the listeners of the server as peers', async (t) => {
+  const sends = [];
+  const allocated = async (options, values = []) => {
+    const f = fixture(t, { ...turnOptions(false), ...options });
+    f.ice.openRelay = async (allocation) => {
+      allocation.port = 45000;
+      const send = (data, port, address, done) => {
+        sends.push(`${address}:${port}`);
+        done(null);
+      };
+      return { close: (done) => done(), send };
+    };
+    await f.exchange('allocate', [TRANSPORT].concat(values));
+    return f;
+  };
+  const request = (f, method, address, port, values = []) => {
+    const transactionId = crypto.randomBytes(12);
+    const peer = peerAttribute(transactionId, port, address);
+    const attributes = values.concat([peer]);
+    return f.exchange(method, attributes, f.auth, { transactionId });
+  };
+  const send = (f, address, port) => {
+    const transactionId = crypto.randomBytes(12);
+    const peer = peerAttribute(transactionId, port, address);
+    const data = { type: 0x0013, value: Buffer.from('payload') };
+    const options = { transactionId, kind: 'indication' };
+    const indication = packet('send', [peer, data], null, options);
+    return f.ice.receive(f.socket, indication, REMOTE);
+  };
+  const publicAddress = '198.51.100.7';
+  const listen = '203.0.113.9';
+  const f = await allocated({ publicAddress, listen, tlsPort: 5349 });
+  const channel = [channelNumber(0x4000)];
+  const refused = [
+    await request(f, 'createPermission', publicAddress, 3478),
+    await request(f, 'channelBind', publicAddress, 5349, channel),
+    await request(f, 'channelBind', listen, 3478, channel),
+  ];
+  for (const reply of refused) expectCode(reply, 403, f.auth.key);
+  const relay = await request(f, 'createPermission', publicAddress, 45001);
+  expectCode(relay, 0, f.auth.key);
+  await send(f, publicAddress, 3478);
+  await send(f, publicAddress, 45001);
+  assert.deepEqual(sends, [`${publicAddress}:45001`]);
+  const ipv6 = { type: 0x0017, value: Buffer.from([2, 0, 0, 0]) };
+  const v6 = await allocated({ publicAddress: '2001:db8::7' }, [ipv6]);
+  const own = await request(v6, 'createPermission', '2001:db8::7', 3478);
+  expectCode(own, 403, v6.auth.key);
+  const other = await request(v6, 'createPermission', '2001:db8::7', 45001);
+  expectCode(other, 0, v6.auth.key);
+});
+
 test('close waits for pending Allocate and replay cleanup', async (t) => {
   const { ice, auth, socket, packets } = fixture(t);
   const opening = Promise.withResolvers();
@@ -397,7 +627,6 @@ test('close waits for pending Allocate and replay cleanup', async (t) => {
   assert.equal(packets.length, 0);
   assert.equal(ice.closingAllocations.size, 0);
   assert.equal(ice.pendingRequests.size, 0);
-  assert.equal(ice.responses.size, 0);
   assert.equal(ice.timer, null);
 });
 
@@ -452,25 +681,76 @@ test('failed relay opens release allocation ownership', async (t) => {
   });
 });
 
-test('transaction collisions drop and cache stays bounded', async (t) => {
+test('repeated Allocate gets the first response, others get 437', async (t) => {
   const { ice, socket, auth, packets, exchange } = fixture(t);
+  ice.openRelay = async (allocation) => {
+    allocation.port = 45000;
+    return { close: (done) => done() };
+  };
   const transactionId = crypto.randomBytes(12);
-  const first = await exchange('allocate', [], auth, { transactionId });
-  expectCode(first, 400, auth.key);
-  const count = packets.length;
-  await exchange('allocate', [TRANSPORT], auth, { transactionId });
-  assert.equal(packets.length, count);
-  const collision = packet('refresh', [], null, { transactionId });
-  await ice.receive(socket, collision, REMOTE);
-  assert.equal(packets.length, count);
-  const end = 8192 - ice.responses.size;
-  for (let i = 0; i < end; i++) {
-    await exchange('allocate', []);
+  const rejected = await exchange('allocate', [], auth, { transactionId });
+  expectCode(rejected, 400, auth.key);
+  const success = await exchange('allocate', [TRANSPORT], auth, {
+    transactionId,
+  });
+  expectCode(success, 0, auth.key);
+  const reused = await exchange('allocate', [], auth, { transactionId });
+  assert.equal(reused.equals(success), true);
+  const other = clientAuth(ice, 'other');
+  const stranger = await exchange('allocate', [TRANSPORT], other, {
+    transactionId,
+  });
+  expectCode(stranger, 437, other.key);
+  const unsigned = packet('allocate', [TRANSPORT], null, { transactionId });
+  await ice.receive(socket, unsigned, REMOTE);
+  assert.equal(codeOf(packets.at(-1)), 401);
+  assert.equal(ice.allocations.size, 1);
+});
+
+test('Refresh with lifetime zero deletes, a repeat gets 437', async (t) => {
+  const { ice, stun, auth, exchange } = fixture(t);
+  ice.openRelay = async (allocation) => {
+    allocation.port = 45000;
+    return { close: (done) => done() };
+  };
+  expectCode(await exchange('allocate', [TRANSPORT]), 0, auth.key);
+  const transactionId = crypto.randomBytes(12);
+  const zero = { type: 0x000d, value: Buffer.alloc(4) };
+  const deleted = await exchange('refresh', [zero], auth, { transactionId });
+  expectCode(deleted, 0, auth.key);
+  const lifetime = stun.find(stun.decode(deleted), 0x000d).value;
+  assert.equal(lifetime.readUInt32BE(0), 0);
+  assert.equal(ice.allocations.size, 0);
+  const repeated = await exchange('refresh', [zero], auth, { transactionId });
+  expectCode(repeated, 437, auth.key);
+});
+
+test('a flood of requests keeps others answered', async (t) => {
+  const { ice, socket, packets } = fixture(t);
+  ice.openRelay = async (allocation) => {
+    allocation.port = 45000;
+    return { close: (done) => done() };
+  };
+  const flooder = clientAuth(ice, 'flooder');
+  const count = 8193;
+  for (let i = 0; i < count; i++) {
+    const refresh = packet('refresh', [], flooder);
+    await ice.receive(socket, refresh, REMOTE);
   }
-  assert.equal(ice.responses.size, 8192);
-  const before = packets.length;
-  await exchange('refresh', []);
-  assert.equal(packets.length, before);
-  ice.sweep(Date.now() + 41000);
-  assert.equal(ice.responses.size, 0);
+  assert.equal(packets.length, count);
+  assert.equal(codeOf(packets.at(-1)), 437);
+  const honest = clientAuth(ice, 'honest');
+  const remote = { ...REMOTE, port: 50001 };
+  const allocate = packet('allocate', [TRANSPORT], honest);
+  await ice.receive(socket, allocate, remote);
+  expectCode(packets.at(-1), 0, honest.key);
+});
+
+test('the 401 challenge stays small', async (t) => {
+  const { stun, exchange } = fixture(t);
+  const challenge = await exchange('allocate', [], null);
+  assert.equal(codeOf(challenge), 401);
+  const nonce = stun.find(stun.decode(challenge), 0x0015).value;
+  assert.equal(nonce.length, 27);
+  assert.equal(challenge.length, 92);
 });
