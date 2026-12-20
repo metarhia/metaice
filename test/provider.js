@@ -49,9 +49,9 @@ const providerOptions = (relayPorts, extra = {}) => ({
   ...extra,
 });
 
-const authFor = (options, peer) => {
+const authFor = (options, peer, port) => {
   const { ice } = loadIce(options);
-  return clientAuth(ice, peer);
+  return clientAuth(ice, peer, port);
 };
 
 const datagramLink = (handle, client, impress) => {
@@ -262,7 +262,7 @@ test(
       deliver: (buffer) => pair.client.write(buffer),
       next: pair.next,
       localPort: pair.port,
-      auth: authFor(options, 'tcp-peer'),
+      auth: authFor(options, 'tcp-peer', pair.port),
       peer,
       logs,
       label: 'tcp',
@@ -291,7 +291,7 @@ test(
       deliver: (buffer) => pair.client.write(buffer),
       next: pair.next,
       localPort: pair.port,
-      auth: authFor(options, 'tls-peer'),
+      auth: authFor(options, 'tls-peer', pair.port),
       peer,
       logs,
       label: 'tls',
@@ -323,7 +323,7 @@ test(
       deliver: (buffer) => handle.datagram(buffer, remote, impress.socket),
       next: client.next,
       localPort: client.port,
-      auth: authFor(options, 'udp-peer'),
+      auth: authFor(options, 'udp-peer', client.port),
       peer,
       logs,
       label: 'udp',
@@ -352,7 +352,7 @@ test(
     const client = await openUdp(t);
     await closeSocket(leftSocket);
     const link = datagramLink(left, client, impress);
-    const auth = authFor(options, 'slice-peer');
+    const auth = authFor(options, 'slice-peer', client.port);
     const success = await sendRequest(link, 'allocate', [TRANSPORT], auth);
     const relay = assertAllocated(success, auth.key);
     assert.equal(relay.port, halves.range[0]);
@@ -367,8 +367,9 @@ test(
     const other = await openUdp(t);
     await closeSocket(rightSocket);
     const rightLink = datagramLink(right, other, impress);
-    const opened = await sendRequest(rightLink, 'allocate', [TRANSPORT], auth);
-    const second = assertAllocated(opened, auth.key);
+    const own = authFor(options, 'slice-peer', other.port);
+    const opened = await sendRequest(rightLink, 'allocate', [TRANSPORT], own);
+    const second = assertAllocated(opened, own.key);
     assert.equal(second.port, halves.range[0] + 100);
     assert.deepEqual(relaySlice(halves.range, 1, 2), [
       halves.range[0] + 100,
@@ -389,10 +390,10 @@ test(
     const lowLogs = [];
     const low = await start(unevenOptions, threadContext(lowLogs, 0, 2));
     t.after(() => low.stop());
-    const lowAuth = authFor(unevenOptions, 'extra-peer');
     const ports = [];
     for (const endpoint of lowClients) {
       const lowLink = datagramLink(low, endpoint, impress);
+      const lowAuth = authFor(unevenOptions, 'extra-peer', endpoint.port);
       const reply = await sendRequest(
         lowLink,
         'allocate',
@@ -412,7 +413,7 @@ test(
       overflowLink,
       'allocate',
       [TRANSPORT],
-      lowAuth,
+      authFor(unevenOptions, 'extra-peer', overflow.port),
     );
     assert.equal(codeOf(denied), 508);
     await low.stop();
@@ -420,7 +421,7 @@ test(
     const high = await start(unevenOptions, threadContext(highLogs, 1, 2));
     t.after(() => high.stop());
     const highLink = datagramLink(high, highClient, impress);
-    const highAuth = authFor(unevenOptions, 'high-peer');
+    const highAuth = authFor(unevenOptions, 'high-peer', highClient.port);
     const highReply = await sendRequest(
       highLink,
       'allocate',
@@ -510,7 +511,7 @@ test(
     const client = await openUdp(t);
     await reserved.release();
     const link = datagramLink(handle, client, impress);
-    const auth = authFor(options, 'stop-peer');
+    const auth = authFor(options, 'stop-peer', client.port);
     const success = await sendRequest(link, 'allocate', [TRANSPORT], auth);
     const relay = assertAllocated(success, auth.key);
     const pair = await openTcp(t);
@@ -540,6 +541,9 @@ test(
     await closed;
     handle.connection(pair.accepted, info);
     await handle.stop();
+    const late = await openTcp(t);
+    handle.connection(late.accepted, connectionInfo(late.accepted, false));
+    assert.equal(late.accepted.destroyed, true);
   },
 );
 
@@ -558,7 +562,7 @@ test(
     const client = await openUdp(t);
     await reserved.release();
     const link = datagramLink(handle, client, impress);
-    const auth = authFor(options, 'sweep-peer');
+    const auth = authFor(options, 'sweep-peer', client.port);
     const success = await sendRequest(link, 'allocate', [TRANSPORT], auth);
     const relay = assertAllocated(success, auth.key);
     await assert.rejects(reservePort(relay.port), { code: 'EADDRINUSE' });
