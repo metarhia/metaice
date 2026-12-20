@@ -8,7 +8,7 @@ const { credentials, iceServers } = require('../metaice.js');
 const { createNonce, checkNonce } = require('../lib/credentials.js');
 
 const NOW = 1_700_000_000_999;
-const ADDRESS = '192.0.2.1';
+const REMOTE = { address: '192.0.2.1', port: 50000 };
 
 test('REST credentials use expiry, peer and the configured TTL', () => {
   const secret = crypto.randomBytes(32).toString('hex');
@@ -41,19 +41,32 @@ test('REST credentials reject invalid peers', () => {
 
 test('nonces are stateless, address bound and valid for ten minutes', () => {
   const secret = crypto.randomBytes(32).toString('hex');
-  const nonce = createNonce(secret, ADDRESS, NOW);
-  assert.equal(createNonce(secret, ADDRESS, NOW), nonce);
-  assert.ok(checkNonce(secret, nonce, ADDRESS, NOW));
-  assert.ok(checkNonce(secret, Buffer.from(nonce), ADDRESS, NOW + 599000));
-  assert.equal(checkNonce(secret, nonce, ADDRESS, NOW + 600000), false);
-  assert.equal(checkNonce(secret, nonce, ADDRESS, NOW - 1000), false);
-  assert.equal(checkNonce(secret, nonce, '192.0.2.2', NOW), false);
+  const nonce = createNonce(secret, REMOTE, NOW);
+  assert.equal(createNonce(secret, REMOTE, NOW), nonce);
+  assert.ok(checkNonce(secret, Buffer.from(nonce), REMOTE, NOW));
+  assert.ok(checkNonce(secret, Buffer.from(nonce), REMOTE, NOW + 599000));
+  assert.equal(
+    checkNonce(secret, Buffer.from(nonce), REMOTE, NOW + 600000),
+    false,
+  );
+  assert.equal(
+    checkNonce(secret, Buffer.from(nonce), REMOTE, NOW - 1000),
+    false,
+  );
+  assert.equal(
+    checkNonce(
+      secret,
+      Buffer.from(nonce),
+      { ...REMOTE, address: '192.0.2.2' },
+      NOW,
+    ),
+    false,
+  );
   const otherSecret = crypto.randomBytes(32).toString('hex');
-  assert.equal(checkNonce(otherSecret, nonce, ADDRESS, NOW), false);
+  assert.equal(checkNonce(otherSecret, nonce, REMOTE, NOW), false);
   const forged = crypto.randomBytes(80).toString('base64url');
-  assert.equal(checkNonce(secret, forged, ADDRESS, NOW), false);
-  assert.equal(checkNonce(secret, null, ADDRESS, NOW), false);
-  assert.equal(checkNonce(secret, 'a'.repeat(257), ADDRESS, NOW), false);
+  assert.equal(checkNonce(secret, Buffer.from(forged), REMOTE, NOW), false);
+  assert.equal(checkNonce(secret, Buffer.alloc(257, 'a'), REMOTE, NOW), false);
   assert.equal(nonce.length, 27);
   const bytes = Buffer.from(nonce, 'base64url');
   assert.equal(bytes.length, 20);
@@ -62,12 +75,12 @@ test('nonces are stateless, address bound and valid for ten minutes', () => {
     const tampered = Buffer.from(bytes);
     tampered[index] ^= 1;
     const value = tampered.toString('base64url');
-    assert.equal(checkNonce(secret, value, ADDRESS, NOW), false);
+    assert.equal(checkNonce(secret, value, REMOTE, NOW), false);
   }
   const short = bytes.subarray(0, 19).toString('base64url');
-  assert.equal(checkNonce(secret, short, ADDRESS, NOW), false);
+  assert.equal(checkNonce(secret, short, REMOTE, NOW), false);
   const long = Buffer.concat([bytes, Buffer.alloc(1)]).toString('base64url');
-  assert.equal(checkNonce(secret, long, ADDRESS, NOW), false);
+  assert.equal(checkNonce(secret, long, REMOTE, NOW), false);
 });
 
 test('ICE list advertises STUN and gates TURN on secret and peer', () => {

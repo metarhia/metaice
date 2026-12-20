@@ -171,16 +171,15 @@ const relayData = async (t, transport) => {
 };
 
 const rejectRequests = async (t, transport) => {
-  const { ice, auth, peer, exchange, allocate } = await turnFixture(
-    t,
-    transport.connect,
-    { allowPrivate: false },
-  );
+  const settings = { allowPrivate: false };
+  const f = await turnFixture(t, transport.connect, settings);
+  const { ice, client, auth, peer, exchange, allocate } = f;
   const wrong = { ...auth, key: crypto.randomBytes(16) };
   expectCode(await exchange('allocate', [TRANSPORT], wrong), 401);
+  const local = { address: '127.0.0.1', port: client.port };
   const stale = {
     ...auth,
-    nonce: createNonce(ice.options.secret, '127.0.0.1', Date.now() - 601000),
+    nonce: createNonce(ice.options.secret, local, Date.now() - 601000),
   };
   expectCode(await exchange('allocate', [TRANSPORT], stale), 438, auth.key);
   await allocate();
@@ -190,7 +189,7 @@ const rejectRequests = async (t, transport) => {
     403,
     auth.key,
   );
-  const identity = clientAuth(ice, 'wrong-owner');
+  const identity = clientAuth(ice, 'wrong-owner', client.port);
   expectCode(await exchange('refresh', [], identity), 441, identity.key);
   expectCode(await exchange('channelBind', []), 400, auth.key);
 };
@@ -206,11 +205,12 @@ const exhaustRelays = async (t, transport) => {
   const relay = await allocate();
   assert.equal(relay.port, occupiedPort + 1);
   const other = await transport.connect(t, port);
-  const request = packet('allocate', [TRANSPORT], auth);
+  const samePeer = clientAuth(ice, 'socket-peer', other.port);
+  const request = packet('allocate', [TRANSPORT], samePeer);
   const reply = other.next();
   other.send(request, port);
-  expectCode(await reply, 486, auth.key);
-  const secondAuth = clientAuth(ice, 'second-peer');
+  expectCode(await reply, 486, samePeer.key);
+  const secondAuth = clientAuth(ice, 'second-peer', other.port);
   const exhausted = other.next();
   other.send(packet('allocate', [TRANSPORT], secondAuth), port);
   expectCode(await exhausted, 508, secondAuth.key);
@@ -315,7 +315,7 @@ const closeDuringOpen = async (t, transport) => {
   const release = () => opening.resolve();
   const f = await turnFixture(t, transport.connect, { release });
   const { ice, client, auth, port, config } = f;
-  const started = holdRelay(ice, opening);
+  const started = holdRelay(t, opening);
   client.send(packet('allocate', [TRANSPORT], auth), port);
   await started;
   const allocation = ice.allocations.values().next().value;
@@ -328,7 +328,6 @@ const closeDuringOpen = async (t, transport) => {
   opening.resolve();
   await closing;
   assert.equal(ice.relayPorts.size, 0);
-  assert.equal(ice.pendingRequests.size, 0);
   assert.equal(ice.closingAllocations.size, 0);
   assert.equal(ice.timer, null);
   const replacement = loadIce({ ...config, port }).ice;

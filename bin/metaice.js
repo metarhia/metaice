@@ -64,8 +64,7 @@ const main = async () => {
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-  const context = { name: 'metaice', console, mode: '' };
-  service = await start(options, context);
+  service = await start(options, { console });
   if (isStopping) await stop();
 };
 

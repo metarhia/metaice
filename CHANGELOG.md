@@ -5,8 +5,11 @@
 - `credentials` and `iceServers` reject invalid peers when issuing TURN
   credentials. Peers must contain 1 to 128 characters from `A-Z`, `a-z`,
   `0-9`, `_` and `-`.
-- `IceServer` and `start` require two integers for `relayPorts` with
+- `IceServer` and `start` refuse options of a wrong type or out of range,
+  and keep a frozen copy. `relayPorts` are two integers with
   `1 <= first <= last <= 65535`. Listener `port: 0` selects a free port.
+- `credentials` refuses an empty secret and a lifetime that the server
+  could not accept.
 - Export `isPrivate(address)`, the private address policy of relay peers,
   from the package and its typings. It refuses IPv6 forms of private IPv4
   addresses and checks the IPv4 address inside the NAT64 prefix.
@@ -20,8 +23,9 @@
   listens and returns `{ stop }`.
 - Add TURN over TCP and TLS with stream framing, padded ChannelData,
   allocation removal when the connection closes, and PEM certificates.
-  Close misframed connections, bound the data queued for a client that
-  does not read, and limit connections in total with `maxConnections`.
+  Close misframed connections, stop reading a connection while its request
+  is pending or its replies are not read, drop relayed packets for a slow
+  client, and limit connections in total with `maxConnections`.
   A connection without an allocation closes 10 seconds after it opens or
   after its latest request with valid credentials, whatever it sends, and
   a TLS handshake must finish within 5 seconds. `connectionsPerAddress`
@@ -31,12 +35,16 @@
 - Add authenticated UDP TURN allocations, permissions, channels, Send/Data
   indications, refresh, Allocate retransmissions, expiry, quotas and rate
   limits. The private address policy is checked when a permission is
-  granted, and server options are frozen. CreatePermission and ChannelBind
-  share the limit of 1024 peer IPs for an allocation. Relays refuse the
-  listen and relay address of the server with its `port` or `tlsPort`, and
-  keep relay ports of other allocations reachable.
-- Add TURN REST credentials, stateless address-bound nonces, browser ICE
-  server lists and TypeScript helper and server option declarations.
+  granted. CreatePermission ignores the port of a peer. CreatePermission
+  and ChannelBind share the limit of 1024 live permissions for an
+  allocation. Relays refuse the listeners of the server at every address of
+  the host, also those that impress owns, and keep relay ports of other
+  allocations reachable. Teredo peers are refused.
+- Requests without USERNAME, REALM or NONCE receive 400, a Refresh for
+  another address family 443, and DONT-FRAGMENT 420.
+- Add TURN REST credentials, stateless nonces bound to the client address
+  and port, browser ICE server lists and TypeScript helper and server option
+  declarations.
 - Track pending relay opens and already-closing allocations through awaited
   shutdown and listener failures; report live allocation stats and safe logs.
 - Port TURN security and UDP relay tests with selected free relay ranges,

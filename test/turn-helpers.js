@@ -8,6 +8,7 @@ const net = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const { IceServer, stun, credentials } = require('../metaice.js');
+const { Allocation } = require('../lib/allocation.js');
 const { createNonce } = require('../lib/credentials.js');
 const { closeSocket } = require('../lib/sockets.js');
 
@@ -39,14 +40,15 @@ const turnOptions = (allowPrivatePeers = true) => {
   return { secret, allowPrivatePeers, publicAddress };
 };
 
-const clientAuth = (ice, peer, address = '127.0.0.1') => {
+// A nonce is valid for one client address and port
+const clientAuth = (ice, peer, port, address = '127.0.0.1') => {
   const identity = credentials({ ...ice.options, peer });
   const { realm, secret } = ice.options;
   const key = stun.longTermKey(identity.username, realm, identity.credential);
   return {
     username: identity.username,
     realm,
-    nonce: createNonce(secret, address),
+    nonce: createNonce(secret, { address, port }),
     key,
   };
 };
@@ -304,14 +306,25 @@ const waitForExit = async (child) => {
   }
 };
 
-const holdRelay = (ice, opening) => {
+// Replaces the opening of relays: the original one is passed as open
+const mockRelay = (t, openRelay) => {
+  const original = Allocation.prototype.openRelay;
+  const replacement = {
+    openRelay() {
+      return openRelay(this, () => original.call(this));
+    },
+  };
+  t.mock.method(Allocation.prototype, 'openRelay', replacement.openRelay);
+};
+
+const holdRelay = (t, opening) => {
   const started = Promise.withResolvers();
-  ice.openRelay = async (allocation) => {
-    const relay = await allocation.openRelay();
+  mockRelay(t, async (allocation, open) => {
+    const relay = await open();
     started.resolve();
     await opening.promise;
     return relay;
-  };
+  });
   return started.promise;
 };
 
@@ -336,7 +349,7 @@ const turnFixture = async (t, connect, options = {}) => {
   const port = ice.ports.udp;
   const client = await connect(t, port);
   const peer = await openUdp(t);
-  const auth = clientAuth(ice, 'socket-peer');
+  const auth = clientAuth(ice, 'socket-peer', client.port);
   const exchange = (method, attributes, identity = auth, settings = {}) => {
     const reply = client.next();
     client.send(packet(method, attributes, identity, settings), port);
@@ -376,6 +389,7 @@ module.exports = {
   openFrames,
   exchangeUdp,
   waitForExit,
+  mockRelay,
   holdRelay,
   turnFixture,
 };

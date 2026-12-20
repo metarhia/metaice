@@ -250,8 +250,12 @@ test('STUN Binding server', { timeout: 30000 }, async (t) => {
     server.write = (client, packet) => replies.push(packet);
     const remote = { address: '127.0.0.1', port: 50000 };
     const socket = { address: () => remote };
-    const udp = { socket, transport: 'udp' };
-    const tcp = { socket, transport: 'tcp', id: 'tcp' };
+    const tcp = {
+      transport: 'tcp',
+      id: 'tcp',
+      isStream: true,
+      reply: (packet) => replies.push(packet),
+    };
     const value = Buffer.alloc(0);
     const attributes = [];
     for (let i = 0; i < 16000; i++) attributes.push({ type: 0x100 + i, value });
@@ -259,10 +263,11 @@ test('STUN Binding server', { timeout: 30000 }, async (t) => {
     const bounded = request(attributes.slice(0, 63));
     const dropped = [request(attributes.slice(0, 64)), request(attributes)];
     const small = request(attributes.slice(0, 1));
-    for (const packet of dropped) await server.receive(udp, packet, remote);
-    await server.receive(udp, small, remote);
+    const receive = (packet) => server.receiveDatagram(socket, packet, remote);
+    for (const packet of dropped) await receive(packet);
+    await receive(small);
     assert.strictEqual(replies.length, 0);
-    await server.receive(udp, bounded, remote);
+    await receive(bounded);
     await server.receive(tcp, small, remote);
     assert.strictEqual(replies.length, 2);
     const listed = (reply) => {

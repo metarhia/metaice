@@ -55,8 +55,8 @@ so a `420` response larger than its UDP request is not sent.
 TCP and TLS are streams. Each connection is buffered and cut into frames
 in order: a STUN message is 20 bytes plus its length, and ChannelData is
 4 bytes plus its length, padded up to a multiple of 4. Padding is not
-payload. The server writes each response before it reads the next frame
-on that connection. UDP stays one datagram per message and does not pad
+payload. The server writes each response before it handles the next frame
+on that connection, and does not read the socket in the meantime. UDP stays one datagram per message and does not pad
 ChannelData. Outbound ChannelData on TCP and TLS is zero-padded; three
 payload bytes occupy an 8-byte frame, and five occupy a 12-byte frame.
 Closing the TCP or TLS connection deletes its allocation. TLS reads PEM
@@ -71,7 +71,9 @@ shared address can still use every relay. A TLS connection counts from
 the TCP accept, before its handshake. Under impress the limits apply to
 each thread. An idle connection holds about 3 KB of JavaScript heap, under
 12 KB of process memory and one file descriptor, so the default total
-bounds idle connections at about 50 MB.
+bounds idle connections at about 50 MB. A hostile one can make the server
+hold one unfinished frame, up to 64 KiB, and the queue described below.
+Lower `maxConnections` where this product is too much.
 
 The server closes a TCP or TLS connection after a frame that is neither
 STUN nor ChannelData. Whatever it sends, a connection without an
@@ -82,8 +84,10 @@ terminates TLS and the 10 seconds count from the handover.
 
 While more than 256 KiB waits to be sent to the client, packets relayed to
 it are dropped whole and counted in `dropped`, as TURN carries datagrams
-that may be lost. While more than 1 MiB waits, the server stops reading
-the connection until the client has read its replies.
+that may be lost. Replies are never dropped. When a reply finds the queue
+over this limit, the server handles no further frames of the connection and
+relays nothing to it until the queue is empty. Data that the client sends to
+its peers does not wait for a queue that only relayed packets fill.
 
 An empty `secret` disables TURN while keeping STUN available. With a
 secret, UDP, TCP, and TLS clients can Allocate and Refresh relays,
@@ -119,11 +123,17 @@ which RFC 8656 tells the client to treat as success.
 | `tlsPort`               | `0`                  | TURN over TLS; zero disables it                                                             |
 | `tls`                   | `null`               | `{ key, cert }` PEM paths relative to the working directory; required with `tlsPort`        |
 
-`relayPorts` must be a pair of integers `[first, last]` with
-`1 <= first <= last <= 65535`. The constructor throws for an invalid range.
+The constructor throws for an option of a wrong type or out of range.
+`relayPorts` and `allocationLifetime` are pairs of integers with
+`1 <= first <= last`, up to 65535 for ports. `port` and `tlsPort` are
+integers from 0 to 65535. Other numeric options are integers of at least 1.
+`allowPrivatePeers` must be a boolean, so the string `'false'` is an error.
+`publicAddress` must be an IP address or an empty string. `realm` and
+`software` are shorter than 128 characters.
 
 `host` and `external` from application options are ignored. The server
-keeps a frozen copy of its options; create a new server to change them.
+keeps a frozen copy of its options with `tls` and both ranges; create a new
+server to change them. `console` is used as given.
 
 `close()` closes every listener, accepted TCP connection, relay socket and
 timer, and resolves after all close, including pending opens and relays
@@ -140,7 +150,7 @@ When TLS is enabled, also open `tlsPort` for TCP. Set `publicAddress`
 when advertising an address outside the host, such as behind NAT. Keep
 the secret outside source control and share it only
 with the application issuing credentials. Nonces expire after ten minutes
-and are bound to the client address. Authenticated replies carry
+and are bound to the client address and port. Authenticated replies carry
 MESSAGE-INTEGRITY and FINGERPRINT. Attributes after MESSAGE-INTEGRITY
 cannot change server state. Credentials, secrets and packet contents are
 never logged.
@@ -152,28 +162,52 @@ that could reach them:
 | Peers      | Refused ranges                                                                                                                                                                |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | IPv4       | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` |
-| IPv6       | `::/96`, `::ffff:0:0/96`, `64:ff9b:1::/48`, `2002::/16`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`                                                                     |
+| IPv6       | `::/96`, `::ffff:0:0/96`, `64:ff9b:1::/48`, `2001::/32`, `2002::/16`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`                                                        |
 | NAT64 IPv6 | `64:ff9b::/96` when its last 32 bits are a refused IPv4 address                                                                                                               |
 
 A public IPv4 address in the NAT64 prefix stays reachable, so IPv6-only
 hosts behind NAT64 can relay to it. CreatePermission and ChannelBind apply
 this policy before they grant a permission, and every relayed packet, in
 either direction, needs a live permission for its peer IP. Permissions
-apply to peer IPs, and permission requests are atomic. Channels bind a
-peer IP and port. Expired permissions and channels stop forwarding even
-before the sweep timer runs. CreatePermission and ChannelBind together
-hold at most 1024 peer IPs for an allocation; a request that would add
-more receives 508.
+apply to peer IPs, and permission requests are atomic. CreatePermission
+ignores the port of a peer, also port zero. Channels bind a peer IP and
+port. Expired permissions and channels stop forwarding at once.
+CreatePermission and ChannelBind together hold at most 1024 live
+permissions for an allocation; a request that would add more receives 508.
+
 Relays never carry clients to the listeners of the server itself.
-CreatePermission and ChannelBind receive 403 for a peer at `listen` or at
-the relay address (`publicAddress` when set) with `port` or `tlsPort`, and
-Send indications to it are dropped. Relay ports on the same address stay
-reachable, so two clients of one server can meet through their relays.
+ChannelBind receives 403 for such a peer, and Send indications to it are
+dropped. CreatePermission succeeds, as it opens an IP and not a port. A
+listener is any address of the host, loopback, `listen` or `publicAddress`
+with `port`, `tlsPort`, a bound listener port, or the local port that the
+client itself is connected to. The last one covers listeners that impress
+owns. Addresses of the host are read for each allocation. Other ports of
+these addresses stay reachable, so two clients of one server can meet
+through their relays.
+
 Each allocation has a one-second token bucket shared by both traffic
 directions. Enable `allowPrivatePeers` only when those peers should be
 reachable through your TURN server. `isPrivate(address)` exports the same
 policy: it returns `true` for an address in a refused range or a non-IP
 string and `false` for a public address.
+
+### Protocol deviations
+
+| Deviation                                                                                                                | Effect                                                                                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Only MESSAGE-INTEGRITY with HMAC-SHA1 and an MD5 key. No MESSAGE-INTEGRITY-SHA256, USERHASH, PASSWORD-ALGORITHMS or DTLS | The mechanism of browsers and TURN REST credentials. Nonces carry no `obMatJos2` cookie, so clients do not expect RFC 8489 features       |
+| DONT-FRAGMENT, EVEN-PORT and RESERVATION-TOKEN receive 420; a Send indication with DONT-FRAGMENT is dropped              | RFC 8656 asks for this without DF support, which Node.js lacks. Ports are not reserved or paired. Clients may retry without the attribute |
+| ADDITIONAL-ADDRESS-FAMILY is ignored                                                                                     | A client receives one relay and asks for the second family with another allocation                                                        |
+| FINGERPRINT is sent but not checked                                                                                      | The ports carry nothing else to tell apart, and MESSAGE-INTEGRITY protects requests                                                       |
+| A UDP `420` larger than its request is not sent                                                                          | Prevents amplification; such a client times out                                                                                           |
+| Teredo, 6to4 and private peers receive 403 unless `allowPrivatePeers` is set                                             | RFC 8656 forbids Teredo and 6to4 peers; `allowPrivatePeers` is for tests and closed networks                                              |
+| Relay ports are assigned from the first free one                                                                         | Ports are predictable, so a peer is trusted by its permission and by the media encryption, not by the port                                |
+| `permissionLifetime` and `channelLifetime` can differ from 300 and 600 seconds                                           | Clients refresh by the standard values, so shorter lifetimes interrupt them                                                               |
+
+An unauthenticated UDP Allocate of 28 bytes receives a 401 of 92 bytes, or
+120 for 56 with IP and UDP headers. The server has no limit of requests per
+source, as a forged source would evade it or lock out its owner. Limit packet
+rates in the firewall when needed.
 
 ## CLI
 
@@ -223,13 +257,17 @@ await handler.stop();
 ```
 
 `context.thread` selects this handler. `start` does not bind, and the
-return value is `{ connection, datagram, stop }`. `connection` reads a TCP
-stream whose TLS is already terminated (`info.tls` selects `tls` or
+return value is `{ connection, datagram, stop }`. `connection` takes over a
+TCP stream whose TLS is already terminated (`info.tls` selects `tls` or
 `tcp`) and resumes the socket after its listeners are attached. `info` is
 `{ port, transport, tls, servername, alpn, remote }`. `datagram` dispatches
-one UDP packet and replies with `socket.send`. `stop()` closes accepted
-connections, relay sockets, and timers, then resolves. A second `stop()`
-is safe.
+one UDP packet, returns nothing and replies with `socket.send`. `stop()`
+closes accepted connections, relay sockets, and timers, then resolves. A
+second `stop()` is safe. A connection that arrives later is destroyed.
+
+Set `port` and `tlsPort` to the ports that impress listens on, also because
+`iceServers` advertises them. A thread learns the ports of its own clients,
+but nothing tells it about a further port of another thread.
 
 Without `stun.turn` in `context.protocols`, the handler answers Binding
 and does not allocate. Each thread receives a contiguous slice of
@@ -266,7 +304,9 @@ seconds. `credentialTtl` defaults to 86400 seconds; `now` defaults to
 and pass only the returned username and credential to the browser.
 
 `peer` must be a string of 1 to 128 characters from `A-Z`, `a-z`, `0-9`,
-`_` and `-`. `credentials` throws for any other value.
+`_` and `-`. `credentials` throws for any other value, for an empty
+`secret`, and for a `credentialTtl` or `now` that the server could not
+accept in a username.
 
 `iceServers({ name, port, tlsPort, secret, peer, credentialTtl, now })`
 returns only a STUN entry when `secret` or `peer` is missing or empty.
@@ -341,12 +381,11 @@ if (message) console.log(stun.verifyIntegrity(packet, message, key));
 | --------------------------------------------------------- | -------------------------------------------------------- |
 | `METHODS`, `ATTRIBUTES`, `CLASSES`                        | Protocol method, attribute, and message class constants  |
 | `typeOf(method, kind)`, `methodOf(type)`, `classOf(type)` | Message type conversions                                 |
+| `paddedSize(size)`                                        | Size rounded up to a multiple of 4                       |
 | `isStun(buffer)`                                          | Checks minimum header size, top bits, and magic cookie   |
 | `decode(buffer, maxAttributes)`, `encode(options)`        | Decoded message or `null`, encoded buffer                |
 | `find(message, type)`                                     | First matching attribute or `undefined`                  |
 | `attribute(type, value)`                                  | Encoded attribute with header and padding                |
-| `header(type, length, transactionId)`                     | Encoded 20-byte STUN header                              |
-| `hmac(key, data)`, `crc(data)`                            | HMAC-SHA1 or four-byte STUN fingerprint                  |
 | `verifyIntegrity(buffer, message, key)`                   | Checks MESSAGE-INTEGRITY                                 |
 | `verifyFingerprint(buffer, message)`                      | Checks the final FINGERPRINT attribute                   |
 | `longTermKey(username, realm, password)`                  | MD5 long-term credential key                             |
@@ -355,8 +394,7 @@ if (message) console.log(stun.verifyIntegrity(packet, message, key));
 | `parseV4(address)`, `parseV6(address)`, `formatV6(bytes)` | Address byte conversions; IPv6 output uses eight groups  |
 | `errorCode(code, reason)`                                 | Encoded ERROR-CODE attribute value                       |
 
-`COOKIE`, `HEADER_SIZE`, `FINGERPRINT_XOR`, `INTEGRITY_SIZE`, and
-`FINGERPRINT_SIZE` are also exported on `stun`. TypeScript declarations
+`COOKIE`, `HEADER_SIZE`, `INTEGRITY_SIZE`, and `FINGERPRINT_SIZE` are also exported on `stun`. TypeScript declarations
 describe the codec and its message, attribute, address, and options types.
 
 ## Development
@@ -375,6 +413,7 @@ npm test
 | `node --test test/stun.js`        | Codec tests only                                                |
 | `node --test test/binding.js`     | UDP4, UDP6, TCP, and lifecycle tests                            |
 | `node --test test/credentials.js` | REST credentials, nonces and ICE URLs                           |
+| `node --test test/options.js`     | Option validation and ownership                                 |
 | `node --test test/turn.js`        | TURN security, replay, lifetime and rate tests without sockets  |
 | `node --test test/turn-udp.js`    | Real UDP TURN protocol, relay and shutdown tests                |
 | `node --test test/turn-tcp.js`    | TCP framing, padding, backlog, deadlines, closing, and TLS TURN |
@@ -408,7 +447,8 @@ during a pending allocation. TCP tests check the same
 protocol over a stream, ChannelData whose length is not a multiple of 4,
 padding that is not delivered as payload, fragmented and coalesced frames,
 allocation removal when the connection closes, a client that reads
-neither relayed data nor replies, the idle timeout with and without an
+neither relayed data nor replies, a flood behind a pending request, the
+idle timeout with and without an
 allocation, a frame of unknown kind, connection limits per address and in
 total, and one Allocate plus ChannelData
 round trip over TLS with a `node:tls` client. Provider tests drive the

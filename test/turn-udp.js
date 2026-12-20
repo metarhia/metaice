@@ -10,7 +10,7 @@ const { testTransport } = require('./turn-cases.js');
 
 const { loadIce, turnOptions, clientAuth, packet, expectCode } = helpers;
 const { assertUdpFree, reserveRange, openUdp, TRANSPORT } = helpers;
-const { holdRelay, turnFixture } = helpers;
+const { holdRelay, mockRelay, turnFixture } = helpers;
 
 testTransport({ name: 'UDP', connect: openUdp, isStream: false });
 
@@ -33,12 +33,12 @@ test(
     };
     listener.socket.on('message', onMessage);
     t.after(() => listener.socket.off('message', onMessage));
-    ice.openRelay = async (allocation) => {
+    mockRelay(t, async (allocation, open) => {
       binds++;
       started.resolve();
       await opening.promise;
-      return allocation.openRelay();
-    };
+      return open();
+    });
     const transactionId = crypto.randomBytes(12);
     const request = packet('allocate', [TRANSPORT], auth, {
       transactionId,
@@ -86,13 +86,13 @@ test(
       await failBind.promise;
       throw new Error('selected listener failure');
     };
-    const started = holdRelay(ice, opening);
+    const started = holdRelay(t, opening);
     const rejected = assert.rejects(ice.listen(), /selected listener failure/);
     await binding.promise;
     const port = ice.ports.udp;
     const client = await openUdp(t);
     await reservations.release();
-    const auth = clientAuth(ice, 'pending-bind');
+    const auth = clientAuth(ice, 'pending-bind', client.port);
     client.send(packet('allocate', [TRANSPORT], auth), port);
     await started;
     const allocation = ice.allocations.values().next().value;
@@ -106,7 +106,6 @@ test(
     await ice.close();
     assert.equal(ice.allocations.size, 0);
     assert.equal(ice.relayPorts.size, 0);
-    assert.equal(ice.pendingRequests.size, 0);
     await assertUdpFree(relayPort);
     const replacement = loadIce({ port, listen: ice.options.listen }).ice;
     t.after(() => replacement.close());

@@ -11,6 +11,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const { once } = require('node:events');
 
+const { stun } = require('../metaice.js');
 const { closeSocket } = require('../lib/sockets.js');
 const helpers = require('./turn-helpers.js');
 const { testTransport } = require('./turn-cases.js');
@@ -18,7 +19,8 @@ const { testTransport } = require('./turn-cases.js');
 const { loadIce, turnOptions, clientAuth, packet, TRANSPORT } = helpers;
 const { expectCode, requestPeer, channelNumber, channelPacket } = helpers;
 const { assertAllocated, assertUdpFree, reserveRange, listenTcp } = helpers;
-const { openUdp, openFrames, holdRelay, turnFixture } = helpers;
+const { openUdp, openFrames, holdRelay, mockRelay } = helpers;
+const { turnFixture } = helpers;
 const TLS_PATHS = {
   key: path.join(__dirname, 'fixtures/turn-key.pem'),
   cert: path.join(__dirname, 'fixtures/turn-cert.pem'),
@@ -83,17 +85,17 @@ test(
     const started = Promise.withResolvers();
     let binds = 0;
     let received = 0;
-    const dispatch = ice.dispatch.bind(ice);
-    ice.dispatch = async (client, buffer, remote) => {
+    const receive = ice.receive.bind(ice);
+    ice.receive = (client, buffer, remote) => {
       received++;
-      return dispatch(client, buffer, remote);
+      return receive(client, buffer, remote);
     };
-    ice.openRelay = async (allocation) => {
+    mockRelay(t, async (allocation, open) => {
       binds++;
       started.resolve();
       await opening.promise;
-      return allocation.openRelay();
-    };
+      return open();
+    });
     const transactionId = crypto.randomBytes(12);
     const request = packet('allocate', [TRANSPORT], auth, {
       transactionId,
@@ -215,7 +217,9 @@ test('TCP connection close releases its allocation and relay', async (t) => {
   assert.deepEqual(client.errors, []);
 });
 
-const serverSocket = (ice) => ice.connections.values().next().value.socket;
+const serverConnection = (ice) => ice.connections.values().next().value;
+
+const serverSocket = (ice) => serverConnection(ice).stream;
 
 const bindingWorks = async (client) => {
   client.send(packet('binding', []));
@@ -267,45 +271,95 @@ test(
   },
 );
 
+const createRequest = () => {
+  const type = stun.typeOf(stun.METHODS.binding, 'request');
+  const transactionId = crypto.randomBytes(12);
+  return stun.encode({ type, transactionId, attributes: [] });
+};
+
+const repeat = (buffer, count) => Buffer.concat(new Array(count).fill(buffer));
+
 test(
-  'TCP stops reading a client that does not read replies',
+  'TCP stops answering a client that does not read replies',
   { timeout: 10000 },
   async (t) => {
-    const { ice, stun, client } = await fixture(t);
-    const socket = serverSocket(ice);
-    const type = stun.typeOf(stun.METHODS.binding, 'request');
-    const request = stun.encode({
-      type,
-      transactionId: crypto.randomBytes(12),
-      attributes: [],
-    });
+    const { ice, client } = await fixture(t);
+    const connection = serverConnection(ice);
     const replySize = 52;
-    const perChunk = 5000;
-    const chunk = Buffer.concat(new Array(perChunk).fill(request));
+    const count = 5000;
     let replied = 0;
     client.socket.on('data', (data) => {
       replied += data.length;
     });
     client.socket.pause();
+    const chunk = repeat(createRequest(), count);
+    // Kernel buffers take an unknown part of the replies first
     let sent = 0;
-    while (!socket.isPaused() && sent < 500_000) {
-      client.socket.write(chunk);
-      sent += perChunk;
+    while (!connection.blocked) {
+      if (client.socket.writableLength === 0) {
+        client.socket.write(chunk);
+        sent++;
+      }
       await nextTurn();
     }
-    assert.equal(socket.isPaused(), true);
-    // Replies of the chunk that crossed the limit and of the next one
-    const chunkReplies = Math.ceil(65536 / request.length) * replySize;
-    const queued = socket.writableLength;
-    assert.ok(queued > 1024 * 1024);
-    assert.ok(queued <= 1024 * 1024 + 2 * chunkReplies);
+    const queued = connection.stream.writableLength;
+    assert.ok(queued > 256 * 1024);
+    assert.ok(queued <= 256 * 1024 + replySize);
     for (let i = 0; i < 10; i++) await nextTurn();
-    assert.equal(socket.writableLength, queued);
+    assert.equal(connection.stream.writableLength, queued);
+    // Relayed packets would keep the queue from becoming empty
+    assert.equal(connection.isBehind(), true);
     client.socket.resume();
-    await waitFor(() => replied === sent * replySize);
-    assert.equal(socket.isPaused(), false);
+    await waitFor(() => replied === sent * count * replySize);
+    assert.equal(connection.blocked, null);
   },
 );
+
+test(
+  'TCP does not read ahead of a pending request or past the close',
+  { timeout: 10000 },
+  async (t) => {
+    const opening = Promise.withResolvers();
+    const release = () => opening.resolve();
+    const { ice, client, auth } = await fixture(t, { release });
+    const connection = serverConnection(ice);
+    const started = holdRelay(t, opening);
+    const receive = ice.receive.bind(ice);
+    let received = 0;
+    ice.receive = (from, buffer, remote) => {
+      received++;
+      return receive(from, buffer, remote);
+    };
+    const flood = repeat(createRequest(), 50000);
+    const allocate = packet('allocate', [TRANSPORT], auth);
+    client.send(Buffer.concat([allocate, flood]));
+    for (let i = 0; i < 16; i++) client.send(flood);
+    await started;
+    for (let i = 0; i < 50; i++) await nextTurn();
+    assert.equal(received, 1);
+    const { readableLength } = connection.stream;
+    assert.ok(readableLength + connection.input.length <= 256 * 1024);
+    connection.close();
+    opening.resolve();
+    await connection.closed;
+    await waitFor(() => ice.relayPorts.size === 0);
+    assert.equal(received, 1);
+    assert.equal(ice.allocations.size, 0);
+    assert.equal(ice.groups.size, 0);
+  },
+);
+
+test('TCP takes the largest frame in small parts', async (t) => {
+  const { client } = await fixture(t);
+  const value = Buffer.alloc(65000);
+  const large = packet('binding', [{ type: 0xaaaa, value }]);
+  for (let offset = 0; offset < large.length; offset += 1000) {
+    client.send(large.subarray(offset, offset + 1000));
+    await nextTurn();
+  }
+  expectCode(await client.next(), 0);
+  await bindingWorks(client);
+});
 
 test('TCP deadline is renewed only by an accepted sign-in', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -330,17 +384,18 @@ test('TCP allocated connections leave the address limit', async (t) => {
   const { ice, auth, exchange, allocate } = f;
   const socket = serverSocket(ice);
   await allocate();
-  assert.equal(ice.addresses.size, 0);
+  assert.equal(ice.groups.size, 0);
+  expectCode(await exchange('refresh', []), 0, auth.key);
   t.mock.timers.tick(30000);
   assert.equal(socket.destroyed, false);
   const second = await stream(t, ice.ports.tcp);
   await bindingWorks(second);
   const third = await stream(t, ice.ports.tcp);
   await third.closed;
-  assert.equal(ice.admitted, 2);
+  assert.equal(ice.connections.size, 2);
   const zero = { type: 0x000d, value: Buffer.alloc(4) };
   expectCode(await exchange('refresh', [zero]), 0, auth.key);
-  assert.equal(ice.addresses.get('127.0.0.1'), 2);
+  assert.equal(ice.groups.get('127.0.0.1'), 2);
   t.mock.timers.tick(10000);
   assert.equal(socket.destroyed, true);
   await second.closed;
@@ -373,9 +428,9 @@ test('TCP connections are limited per address and in total', async (t) => {
   const second = await stream(t, perAddress.ports.tcp);
   const third = await stream(t, perAddress.ports.tcp);
   await third.closed;
-  assert.equal(perAddress.admitted, 2);
+  assert.equal(perAddress.connections.size, 2);
   await first.close();
-  await waitFor(() => perAddress.admitted === 1);
+  await waitFor(() => perAddress.connections.size === 1);
   const fourth = await stream(t, perAddress.ports.tcp);
   for (const client of [second, fourth]) await bindingWorks(client);
   const total = await listen({ maxConnections: 2 });
@@ -384,12 +439,12 @@ test('TCP connections are limited per address and in total', async (t) => {
   const sixth = await stream(t, total.ports.tcp);
   const seventh = await stream(t, total.ports.tcp);
   await seventh.closed;
-  assert.equal(total.admitted, 2);
+  assert.equal(total.connections.size, 2);
   for (const client of [fifth, sixth]) await bindingWorks(client);
   for (const ice of [perAddress, total]) {
     await ice.close();
-    assert.equal(ice.admitted, 0);
-    assert.equal(ice.addresses.size, 0);
+    assert.equal(ice.connections.size, 0);
+    assert.equal(ice.groups.size, 0);
   }
 });
 
@@ -400,7 +455,7 @@ test(
     const opening = Promise.withResolvers();
     const release = () => opening.resolve();
     const { ice, client, auth, port } = await fixture(t, { release });
-    const started = holdRelay(ice, opening);
+    const started = holdRelay(t, opening);
     client.send(packet('allocate', [TRANSPORT], auth), port);
     await started;
     const allocation = ice.allocations.values().next().value;
@@ -421,7 +476,6 @@ test(
     opening.resolve();
     await completion;
     assert.equal(ice.relayPorts.size, 0);
-    assert.equal(ice.pendingRequests.size, 0);
     await assertUdpFree(relayPort);
   },
 );
@@ -454,14 +508,14 @@ test(
     const client = await stream(t, ice.ports.tls, tlsOptions);
     assert.equal(client.socket.authorized, true);
     const peer = await openUdp(t);
-    const auth = clientAuth(ice, 'tls-peer');
+    const auth = clientAuth(ice, 'tls-peer', client.port);
     client.send(packet('allocate', [TRANSPORT], null));
     const challenge = stun.decode(await client.next());
     auth.nonce = stun.find(challenge, 0x0015).value.toString();
     client.send(packet('allocate', [TRANSPORT], auth));
     const success = await client.next();
     const relay = assertAllocated(success, auth.key);
-    assert.equal(ice.addresses.size, 0);
+    assert.equal(ice.groups.size, 0);
     const binding = requestPeer(peer.port, [channelNumber(0x4000)]);
     client.send(packet('channelBind', binding.attributes, auth, binding));
     expectCode(await client.next(), 0, auth.key);
@@ -478,7 +532,9 @@ test(
     assert.equal(ice.stats().received, 5);
     assert.ok(logs.some((line) => line.includes('client=tls relay=udp:')));
     await client.close();
-    await waitFor(() => ice.relayPorts.size === 0 && ice.handshakes.size === 0);
+    await waitFor(
+      () => ice.relayPorts.size === 0 && ice.connections.size === 0,
+    );
     assert.equal(ice.allocations.size, 0);
     await ice.close();
     await assertUdpFree(relay.port);
@@ -562,13 +618,13 @@ test(
       await failBind.promise;
       return bindTls(port);
     };
-    const started = holdRelay(ice, opening);
+    const started = holdRelay(t, opening);
     const rejected = assert.rejects(ice.listen(), { code: 'EADDRINUSE' });
     await binding.promise;
     const port = ice.ports.tcp;
     const client = await stream(t, port);
     await reservations.release();
-    const auth = clientAuth(ice, 'pending-tls-bind');
+    const auth = clientAuth(ice, 'pending-tls-bind', client.port);
     client.send(packet('allocate', [TRANSPORT], auth));
     await started;
     const allocation = ice.allocations.values().next().value;
@@ -583,7 +639,6 @@ test(
     assert.equal(ice.allocations.size, 0);
     assert.equal(ice.relayPorts.size, 0);
     assert.equal(ice.connections.size, 0);
-    assert.equal(ice.pendingRequests.size, 0);
     await assertUdpFree(relayPort);
     const replacement = loadIce({ port, listen: ice.options.listen }).ice;
     t.after(() => replacement.close());
@@ -607,12 +662,12 @@ test(handshakeTitle, async (t) => {
   t.after(() => ice.close());
   await ice.listen();
   const client = await stream(t, ice.ports.tls);
-  await waitFor(() => ice.handshakes.size === 1);
+  await waitFor(() => ice.connections.size === 1);
   const closing = ice.close();
   assert.equal(ice.close(), closing);
   await closing;
   await client.closed;
-  assert.equal(ice.handshakes.size, 0);
+  assert.equal(ice.connections.size, 0);
   const replacement = loadIce({
     port: 0,
     listen: '127.0.0.1',
@@ -648,6 +703,6 @@ test('TLS handshake has a fixed deadline', { timeout: 10000 }, async (t) => {
   t.after(() => clearInterval(trickle));
   await client.closed;
   clearInterval(trickle);
-  await waitFor(() => ice.admitted === 0 && ice.handshakes.size === 0);
-  assert.equal(ice.addresses.size, 0);
+  await waitFor(() => ice.connections.size === 0);
+  assert.equal(ice.groups.size, 0);
 });
