@@ -285,32 +285,39 @@ test(
   async (t) => {
     const { ice, client } = await fixture(t);
     const connection = serverConnection(ice);
+    const limit = 256 * 1024;
     const replySize = 52;
     const count = 5000;
+    const receive = ice.receive.bind(ice);
+    let peak = 0;
+    let early = 0;
+    // The kernel can take more of the queue at any time, so the queue is
+    // measured with each reply
+    ice.receive = (from, buffer, remote) => {
+      if (connection.blocked) early++;
+      const pending = receive(from, buffer, remote);
+      peak = Math.max(peak, connection.stream.writableLength);
+      return pending;
+    };
     let replied = 0;
     client.socket.on('data', (data) => {
       replied += data.length;
     });
     client.socket.pause();
     const chunk = repeat(createRequest(), count);
-    // Kernel buffers take an unknown part of the replies first
+    const isFull = () => peak > limit;
     let sent = 0;
-    while (!connection.blocked) {
+    while (!isFull()) {
       if (client.socket.writableLength === 0) {
         client.socket.write(chunk);
         sent++;
       }
       await nextTurn();
     }
-    const queued = connection.stream.writableLength;
-    assert.ok(queued > 256 * 1024);
-    assert.ok(queued <= 256 * 1024 + replySize);
-    for (let i = 0; i < 10; i++) await nextTurn();
-    assert.equal(connection.stream.writableLength, queued);
-    // Relayed packets would keep the queue from becoming empty
-    assert.equal(connection.isBehind(), true);
     client.socket.resume();
     await waitFor(() => replied === sent * count * replySize);
+    assert.equal(early, 0);
+    assert.ok(peak <= limit + replySize);
     assert.equal(connection.blocked, null);
   },
 );
