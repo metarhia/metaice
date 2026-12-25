@@ -50,7 +50,7 @@ test('start prefers context.console and frees the port', async () => {
     { name: 'metaice', console: createLogger(used), mode: 'test' },
   );
   const ports = readPorts(used);
-  assert.deepEqual(Object.keys(handle), ['stop']);
+  assert.deepEqual(Object.keys(handle), ['revoke', 'stop']);
   assert.equal(ignored.length, 0);
   assert.equal(ports.udp, ports.tcp);
   assert.equal(ports.tls, 0);

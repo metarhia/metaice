@@ -110,7 +110,7 @@ which RFC 8656 tells the client to treat as success.
 | `realm`                 | `'metaice'`          | Long-term authentication realm                                                              |
 | `secret`                | `''`                 | Shared TURN REST secret; empty disables TURN                                                |
 | `software`              | `'metaice'`          | SOFTWARE response attribute                                                                 |
-| `credentialTtl`         | `86400`              | Credential lifetime in seconds                                                              |
+| `credentialTtl`         | `86400`              | Credential lifetime in seconds, the same as for `credentials`                               |
 | `allocationsPerPeer`    | `10`                 | Simultaneous allocations per credential peer                                                |
 | `allocationLifetime`    | `[600, 3600]`        | Default/minimum and maximum allocation lifetime in seconds                                  |
 | `permissionLifetime`    | `300`                | Peer IP permission lifetime in seconds                                                      |
@@ -191,6 +191,55 @@ reachable through your TURN server. `isPrivate(address)` exports the same
 policy: it returns `true` for an address in a refused range or a non-IP
 string and `false` for a public address.
 
+### Revoking credentials
+
+A credential is valid until its expiry, and the server keeps no list of those
+it accepts. To end the access of a peer earlier, name it and the time:
+
+```js
+server.revoke([{ peer: 'peer-ada', time: Date.now() }]);
+```
+
+`revoke(revocations)` takes an array of `{ peer, time }`, with `time` in
+milliseconds as `Date.now()` gives it. It refuses every credential issued to
+the peer up to the second of `time` and closes the relays allocated with such
+credentials, all before it returns. Their ports are free once the sockets have
+closed. Packets that arrive later are dropped, and requests receive the 401
+that a wrong password gets. A TCP or TLS connection that holds such a relay is
+closed with everything queued in it. An invalid list throws and changes
+nothing. A `time` outside the years 2001 to 5138 is invalid, so seconds or
+microseconds by mistake are refused, while a clock that is years off works.
+
+A credential issued later works, so a peer that is admitted again only needs a
+new one. The username holds whole seconds: a credential issued in the second of
+the revocation is refused too. To issue one at once, call `credentials` with
+`now: Math.max(Date.now(), time + 1000)`.
+
+The server finds the time of issue from the expiry and its own `credentialTtl`,
+so issue credentials with the same value:
+
+| `credentialTtl` of the issuer | Effect of a revocation                                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Longer than the server's      | Credentials issued within the difference before `time` stay valid until they expire, and their relays stay |
+| Shorter than the server's     | New credentials of the peer are refused too, until the difference after `time` has passed                  |
+
+After a change of `credentialTtl`, change the secret too.
+
+Stop issuing credentials to the peer first, then take `time` from the clock
+that issues them. A credential issued while that clock was ahead of `time`
+stays valid until it expires: the clock was set back in between, or another
+machine with a faster clock issued it. With several issuers, add their largest
+clock difference to `time`. By its own clock the server decides when a
+revocation is forgotten. If it jumps ahead by `credentialTtl` and back, the
+revocations are lost and old credentials work again until the list is repeated.
+
+The same list can be repeated at any time: a later `time` replaces an earlier
+one, and relays of newer credentials stay. A revocation is forgotten
+`credentialTtl` after its `time`, when the last credential it covers has
+expired. Until then it is held in memory only, so the application keeps the
+list for `credentialTtl` and gives it to every new server before `listen()`.
+With several servers or threads, give it to each of them.
+
 ### Protocol deviations
 
 | Deviation                                                                                                                | Effect                                                                                                                                    |
@@ -228,6 +277,9 @@ Windows processes. A second signal does not start another close. If
 `close()` fails, the process prints the error and exits 1. A failed
 `listen()` prints the error and exits 1.
 
+The CLI cannot revoke credentials. Use `IceServer` or `start` for that, or
+change the secret and start again, which ends all credentials.
+
 ```sh
 metaice config/ice.js
 ```
@@ -253,17 +305,23 @@ const context = {
 const handler = await start(options, context);
 handler.connection(socket, info);
 handler.datagram(buffer, remote, socket);
+handler.revoke([{ peer: 'peer-ada', time: Date.now() }]);
 await handler.stop();
 ```
 
 `context.thread` selects this handler. `start` does not bind, and the
-return value is `{ connection, datagram, stop }`. `connection` takes over a
-TCP stream whose TLS is already terminated (`info.tls` selects `tls` or
+return value is `{ connection, datagram, revoke, stop }`. `connection` takes
+over a TCP stream whose TLS is already terminated (`info.tls` selects `tls` or
 `tcp`) and resumes the socket after its listeners are attached. `info` is
 `{ port, transport, tls, servername, alpn, remote }`. `datagram` dispatches
 one UDP packet, returns nothing and replies with `socket.send`. `stop()`
 closes accepted connections, relay sockets, and timers, then resolves. A
 second `stop()` is safe. A connection that arrives later is destroyed.
+
+`revoke(revocations)` is the method of the server described in
+[Revoking credentials](#revoking-credentials). Each thread holds its own
+allocations and revocations, so call it on every thread, and on a thread that
+starts before its first packet. Without `stun.turn` it has no effect.
 
 Set `port` and `tlsPort` to the ports that impress listens on, also because
 `iceServers` advertises them. A thread learns the ports of its own clients,
@@ -278,7 +336,10 @@ port when the count does not divide the range. Before splitting the range,
 ports. The sweep timer runs while TURN is on.
 
 Without `context.thread`, `start` keeps the CLI behavior: it calls
-`listen()`, logs `server.ports`, and returns `{ stop }`.
+`listen()`, logs `server.ports`, and returns `{ revoke, stop }`. This form can
+revoke only once it listens. Call `revoke` at once for a list from before the
+start: it also closes the relays opened meanwhile. To revoke before the first
+packet, use `IceServer`.
 
 ## Browser ICE server list and credentials
 
@@ -415,6 +476,7 @@ npm test
 | `node --test test/credentials.js` | REST credentials, nonces and ICE URLs                           |
 | `node --test test/options.js`     | Option validation and ownership                                 |
 | `node --test test/turn.js`        | TURN security, replay, lifetime and rate tests without sockets  |
+| `node --test test/revocation.js`  | Rule, secrecy, expiry and validation of revocations             |
 | `node --test test/turn-udp.js`    | Real UDP TURN protocol, relay and shutdown tests                |
 | `node --test test/turn-tcp.js`    | TCP framing, padding, backlog, deadlines, closing, and TLS TURN |
 | `node --test test/service.js`     | Service start, stop, and a require that does not listen         |
@@ -442,9 +504,9 @@ challenge, the table of refused peer ranges, a private peer refused on
 every relay path, close races and current allocation stats without
 sockets. UDP tests check real challenge/allocation, Send/Data, IP-only
 permissions, channels in both directions, errors, quotas, occupied ports,
-range exhaustion, Refresh, expiry, relay cleanup and listener failure
-during a pending allocation. TCP tests check the same
-protocol over a stream, ChannelData whose length is not a multiple of 4,
+range exhaustion, Refresh, expiry, revocation of one of two peers, relay
+cleanup and listener failure during a pending allocation. TCP tests check
+the same protocol over a stream, ChannelData whose length is not a multiple of 4,
 padding that is not delivered as payload, fragmented and coalesced frames,
 allocation removal when the connection closes, a client that reads
 neither relayed data nor replies, a flood behind a pending request, the

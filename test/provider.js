@@ -111,7 +111,8 @@ const openTls = async (t) => {
 };
 
 const assertHandler = (handle) => {
-  assert.deepEqual(Object.keys(handle), ['connection', 'datagram', 'stop']);
+  const names = ['connection', 'datagram', 'revoke', 'stop'];
+  assert.deepEqual(Object.keys(handle), names);
 };
 
 const assertNoListen = (logs) => {
@@ -435,6 +436,45 @@ test(
 );
 
 test(
+  'each thread takes the same revocations, also at its start',
+  { timeout: 10000 },
+  async (t) => {
+    const reserved = await reserveRange(t, 2);
+    const options = providerOptions(reserved.range);
+    const impress = await openUdp(t);
+    const threads = [];
+    for (let index = 0; index < 2; index++) {
+      const handle = await start(options, threadContext([], index, 2));
+      t.after(() => handle.stop());
+      const client = await openUdp(t);
+      const link = datagramLink(handle, client, impress);
+      const auth = authFor(options, 'ada', client.port);
+      threads.push({ handle, client, link, auth });
+    }
+    await reserved.release();
+    for (const { link, auth } of threads) {
+      const reply = await sendRequest(link, 'allocate', [TRANSPORT], auth);
+      assertAllocated(reply, auth.key);
+    }
+    const revocations = [{ peer: 'ada', time: Date.now() }];
+    for (const { handle } of threads) handle.revoke(revocations);
+    for (const port of reserved.range) await waitUdpFree(port);
+    for (const { link, auth } of threads) {
+      const reply = await sendRequest(link, 'refresh', [], auth);
+      assert.equal(codeOf(reply), 401);
+    }
+    await threads[0].handle.stop();
+    const restarted = await start(options, threadContext([], 0, 2));
+    t.after(() => restarted.stop());
+    restarted.revoke(revocations);
+    const { client, auth } = threads[0];
+    const link = datagramLink(restarted, client, impress);
+    const reply = await sendRequest(link, 'allocate', [TRANSPORT], auth);
+    assert.equal(codeOf(reply), 401);
+  },
+);
+
+test(
   'protocols without stun.turn answer Binding only',
   { timeout: 10000 },
   async (t) => {
@@ -449,6 +489,7 @@ test(
     t.after(() => handle.stop());
     assertHandler(handle);
     await reserved.release();
+    handle.revoke([{ peer: 'ada', time: Date.now() }]);
     const pair = await openTcp(t);
     handle.connection(pair.accepted, connectionInfo(pair.accepted, false));
     const link = {
