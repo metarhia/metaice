@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `revoke([{ peer, time }])` to `IceServer` and to the result of `start`.
+  It refuses the credentials issued to a peer up to that second and closes
+  their relays. Later credentials work. A revocation is kept in memory for
+  `credentialTtl`, which must be the value the credentials are issued with.
 - `credentials` and `iceServers` reject invalid peers when issuing TURN
   credentials. Peers must contain 1 to 128 characters from `A-Z`, `a-z`,
   `0-9`, `_` and `-`.
@@ -14,13 +18,13 @@
   from the package and its typings. It refuses IPv6 forms of private IPv4
   addresses and checks the IPv4 address inside the NAT64 prefix.
 - Add an impress provider: `start` with `context.thread` returns
-  `{ connection, datagram, stop }` without binding, slices relay ports,
+  `{ connection, datagram, revoke, stop }` without binding, slices relay ports,
   honors `context.protocols`, and sweeps allocations while TURN is on.
   Export `protocols` and declare the same list in `package.json`.
 - Add a `metaice` CLI that loads `.js` or `.json` options, logs the bound
   ports, and closes once on SIGINT or SIGTERM.
 - Add `start(options, context)` for the CLI: without `context.thread` it
-  listens and returns `{ stop }`.
+  listens and returns `{ revoke, stop }`.
 - Add TURN over TCP and TLS with stream framing, padded ChannelData,
   allocation removal when the connection closes, and PEM certificates.
   Close misframed connections, stop reading a connection while its request

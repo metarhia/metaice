@@ -114,6 +114,7 @@ interface IceServerOptions {
   /** UDP relay ports must be integers with `1 <= first <= last <= 65535`. */
   relayPorts?: [first: number, last: number];
   secret?: string;
+  /** The same as for `credentials`, the times of revocations rely on it. */
   credentialTtl?: number;
   allocationsPerPeer?: number;
   allocationLifetime?: [number, number];
@@ -145,11 +146,22 @@ interface IceServerStats {
   dropped: number;
 }
 
+interface IceRevocation {
+  peer: string;
+  /** Milliseconds, as from `Date.now()`, in the years 2001 to 5138. */
+  time: number;
+}
+
 declare class IceServer {
   constructor(options?: IceServerOptions);
   readonly ports: IceServerPorts;
   listen(): Promise<void>;
   stats(): IceServerStats;
+  /**
+   * Refuses the credentials issued to the peers up to the second of `time`
+   * and closes their relays.
+   */
+  revoke(revocations: readonly IceRevocation[]): void;
   close(): Promise<void>;
 }
 
@@ -186,6 +198,7 @@ interface IceProviderContext extends IceServiceContext {
 }
 
 interface IceService {
+  revoke(revocations: readonly IceRevocation[]): void;
   stop(): Promise<void>;
 }
 
@@ -258,6 +271,7 @@ export {
   IceServerOptions,
   IceServerPorts,
   IceServerStats,
+  IceRevocation,
   IceServer,
   IceThread,
   IceRemote,

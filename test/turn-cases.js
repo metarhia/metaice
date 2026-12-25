@@ -12,7 +12,7 @@ const { closeSocket } = require('../lib/sockets.js');
 const { loadIce, clientAuth, packet, expectCode, TRANSPORT } = helpers;
 const { peerAttribute, requestPeer, channelNumber, channelPacket } = helpers;
 const { appendUnsigned, assertUdpFree, reserveRange, openUdp } = helpers;
-const { holdRelay, turnFixture } = helpers;
+const { holdRelay, turnFixture, assertAllocated, waitUdpFree } = helpers;
 
 const replayAllocation = async (t, transport) => {
   const { ice, stun, client, auth, port, exchange } = await turnFixture(
@@ -342,6 +342,121 @@ const closeDuringOpen = async (t, transport) => {
   }
 };
 
+// An allocation with a permission and a channel for its own peer
+const openRelay = async (t, transport, f, name) => {
+  const { ice, port } = f;
+  const client = await transport.connect(t, port);
+  const auth = clientAuth(ice, name, client.port);
+  const exchange = (method, attributes, identity = auth, options = {}) => {
+    const reply = client.next();
+    client.send(packet(method, attributes, identity, options), port);
+    return reply;
+  };
+  const relay = assertAllocated(
+    await exchange('allocate', [TRANSPORT]),
+    auth.key,
+  );
+  const peer = await openUdp(t);
+  const binding = requestPeer(peer.port, [channelNumber(0x4000)]);
+  expectCode(
+    await exchange('channelBind', binding.attributes, auth, binding),
+    0,
+    auth.key,
+  );
+  const sendChannel = (text) => {
+    const data = Buffer.from(text);
+    client.send(channelPacket(0x4000, data, transport.isStream), port);
+  };
+  const sendIndication = (text) => {
+    const value = Buffer.from(text);
+    const data = requestPeer(peer.port, [{ type: 0x0013, value }]);
+    const settings = { ...data, kind: 'indication' };
+    client.send(packet('send', data.attributes, null, settings), port);
+  };
+  const carries = async () => {
+    const outbound = peer.next();
+    sendChannel('out');
+    assert.equal((await outbound).toString(), 'out');
+    const sent = peer.next();
+    sendIndication('send');
+    assert.equal((await sent).toString(), 'send');
+    const inbound = client.next();
+    peer.send(Buffer.from('in!!'), relay.port);
+    assert.equal((await inbound).subarray(4).toString(), 'in!!');
+  };
+  const link = { client, auth, exchange, relay, peer, carries };
+  return { ...link, sendChannel, sendIndication };
+};
+
+const revokeRelay = async (t, transport) => {
+  const f = await turnFixture(t, transport.connect);
+  const { ice, config } = f;
+  const own = await openRelay(t, transport, f, 'ada');
+  const other = await openRelay(t, transport, f, 'bob');
+  await own.carries();
+  await other.carries();
+  const time = Date.now();
+  const revocations = [{ peer: 'ada', time }];
+  ice.revoke(revocations);
+  assert.equal(ice.allocations.size, 1);
+  own.sendChannel('late');
+  own.sendIndication('late');
+  own.peer.send(Buffer.from('late'), own.relay.port);
+  await assert.rejects(own.peer.next(100), /timeout/);
+  await assert.rejects(own.client.next(100), /timeout/);
+  await waitUdpFree(own.relay.port);
+  await other.carries();
+
+  if (transport.isStream) await own.client.closed;
+  const again = transport.isStream
+    ? await transport.connect(t, f.port)
+    : own.client;
+  const local = { address: '127.0.0.1', port: again.port };
+  const nonce = createNonce(config.secret, local);
+  const old = { ...own.auth, nonce };
+  const ask = (method, attributes, identity, options) => {
+    const reply = again.next();
+    again.send(packet(method, attributes, identity, options), f.port);
+    return reply;
+  };
+  const target = requestPeer(own.peer.port, [channelNumber(0x4000)]);
+  const requests = {
+    allocate: [TRANSPORT],
+    refresh: [],
+    createPermission: target.attributes,
+    channelBind: target.attributes,
+  };
+  for (const method of Object.keys(requests)) {
+    expectCode(await ask(method, requests[method], old, target), 401);
+  }
+
+  const issuer = { options: { ...config, now: time + 1000 } };
+  const auth = clientAuth(issuer, 'ada', again.port);
+  assertAllocated(await ask('allocate', [TRANSPORT], auth), auth.key);
+  ice.revoke(revocations);
+  assert.equal(ice.allocations.size, 2);
+  expectCode(await ask('refresh', [], auth), 0, auth.key);
+  await other.carries();
+};
+
+const revokeDuringOpen = async (t, transport) => {
+  const opening = Promise.withResolvers();
+  const release = () => opening.resolve();
+  const f = await turnFixture(t, transport.connect, { release });
+  const { ice, client, auth, port } = f;
+  const started = holdRelay(t, opening);
+  client.send(packet('allocate', [TRANSPORT], auth), port);
+  await started;
+  const relayPort = ice.allocations.values().next().value.port;
+  ice.revoke([{ peer: 'socket-peer', time: Date.now() }]);
+  assert.equal(ice.allocations.size, 0);
+  opening.resolve();
+  if (transport.isStream) await client.closed;
+  else expectCode(await client.next(), 508, auth.key);
+  await waitUdpFree(relayPort);
+  assert.equal(ice.relayPorts.size, 0);
+};
+
 const testTransport = (transport) => {
   const { name } = transport;
   const run = (scenario) => (t) => scenario(t, transport);
@@ -360,6 +475,10 @@ const testTransport = (transport) => {
   test(permissions, options, run(validatePermissions));
   const close = `${name} close awaits an opening relay and releases its port`;
   test(close, options, run(closeDuringOpen));
+  const revoke = `${name} revocation closes the relays of one peer`;
+  test(revoke, options, run(revokeRelay));
+  const pending = `${name} revocation closes an opening relay`;
+  test(pending, options, run(revokeDuringOpen));
 };
 
 module.exports = { testTransport };

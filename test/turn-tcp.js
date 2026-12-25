@@ -271,6 +271,40 @@ test(
   },
 );
 
+test('TCP revocation drops what waits for the client', async (t) => {
+  const settings = { relayBitrate: 8e9 };
+  const f = await fixture(t, { settings });
+  const { ice, client, peer, auth, exchange, allocate } = f;
+  await allocate();
+  const target = requestPeer(peer.port);
+  const { attributes } = target;
+  const allowed = await exchange('createPermission', attributes, auth, target);
+  expectCode(allowed, 0, auth.key);
+  const allocation = ice.allocations.values().next().value;
+  const socket = serverSocket(ice);
+  client.socket.pause();
+  const payload = Buffer.alloc(1000, 7);
+  const remote = { address: '127.0.0.1', port: peer.port };
+  while (allocation.dropped === 0) {
+    allocation.fromPeer(payload, remote);
+    await nextTurn();
+  }
+  assert.ok(socket.writableLength > 0);
+  // Includes what still waits in the queue
+  const written = socket.bytesWritten;
+  let delivered = 0;
+  client.socket.on('data', (data) => {
+    delivered += data.length;
+  });
+  ice.revoke([{ peer: 'socket-peer', time: Date.now() }]);
+  assert.equal(socket.destroyed, true);
+  assert.equal(ice.connections.size, 0);
+  assert.equal(ice.groups.size, 0);
+  client.socket.resume();
+  await client.closed;
+  assert.ok(delivered < written);
+});
+
 const createRequest = () => {
   const type = stun.typeOf(stun.METHODS.binding, 'request');
   const transactionId = crypto.randomBytes(12);
