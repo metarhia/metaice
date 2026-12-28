@@ -6,6 +6,7 @@ const { test } = require('node:test');
 
 const { credentials, iceServers } = require('../metaice.js');
 const { createNonce, checkNonce } = require('../lib/credentials.js');
+const { parseUsername } = require('../lib/credentials.js');
 
 const NOW = 1_700_000_000_999;
 const REMOTE = { address: '192.0.2.1', port: 50000 };
@@ -16,7 +17,7 @@ test('REST credentials use expiry, peer and the configured TTL', () => {
   const result = credentials(options);
   const expiry = Math.floor(NOW / 1000) + 86400;
   assert.equal(result.expiry, expiry);
-  assert.equal(result.username, `${expiry}:peer-ada`);
+  assert.equal(result.username, `${expiry}:peer-ada:86400`);
   const expected = crypto
     .createHmac('sha1', secret)
     .update(result.username)
@@ -28,6 +29,20 @@ test('REST credentials use expiry, peer and the configured TTL', () => {
   assert.notEqual(shorter.credential, result.credential);
   const other = credentials({ ...options, peer: 'peer-bob' });
   assert.notEqual(other.credential, result.credential);
+});
+
+test('the same deadline with a different lifetime gives a new login', () => {
+  const options = { secret: 'secret', peer: 'ada', now: NOW };
+  const first = credentials({ ...options, credentialTtl: 7200 });
+  const now = NOW + 3600000;
+  const next = credentials({ ...options, now, credentialTtl: 3600 });
+  assert.equal(first.expiry, next.expiry);
+  assert.notEqual(first.username, next.username);
+  assert.notEqual(first.credential, next.credential);
+  const old = `${first.expiry}:ada`;
+  assert.equal(parseUsername(old), null);
+  assert.equal(parseUsername(`${old}:0`), null);
+  assert.equal(parseUsername(`${old}:4294967296`), null);
 });
 
 test('REST credentials reject invalid peers', () => {
