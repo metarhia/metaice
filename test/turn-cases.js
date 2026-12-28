@@ -430,7 +430,8 @@ const revokeRelay = async (t, transport) => {
     expectCode(await ask(method, requests[method], old, target), 401);
   }
 
-  const issuer = { options: { ...config, now: time + 1000 } };
+  const options = { ...config, now: time + 1000, credentialTtl: 3600 };
+  const issuer = { options };
   const auth = clientAuth(issuer, 'ada', again.port);
   assertAllocated(await ask('allocate', [TRANSPORT], auth), auth.key);
   ice.revoke(revocations);

@@ -51,6 +51,43 @@ test('a revocation covers what was issued up to its second', async (t) => {
   expectCode(await refresh(other), 437, other.key);
 });
 
+test('a longer lifetime never evades a revocation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const { ice, refresh, issue } = fixture(t, {
+    ...turnOptions(),
+    credentialTtl: 3600,
+  });
+  const options = { ...ice.options, now: NOW, credentialTtl: 7200 };
+  const old = () => clientAuth({ options }, 'ada', REMOTE.port);
+  ice.revoke([{ peer: 'ada', time: NOW }]);
+  expectCode(await refresh(old()), 401);
+  const later = issue('ada', NOW + 1000);
+  expectCode(await refresh(later), 437, later.key);
+  t.mock.timers.tick(3600000);
+  ice.sweep();
+  assert.equal(ice.revocations.expiries.size, 0);
+  expectCode(await refresh(old()), 401);
+});
+
+test('revocation compares issue times even with equal deadlines', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const { ice, refresh } = fixture(t, {
+    ...turnOptions(),
+    credentialTtl: 7200,
+  });
+  const options = { ...ice.options, now: NOW };
+  const first = clientAuth({ options }, 'ada', REMOTE.port);
+  t.mock.timers.tick(1800000);
+  ice.revoke([{ peer: 'ada', time: Date.now() }]);
+  t.mock.timers.tick(1800000);
+  const shorter = { ...options, now: Date.now(), credentialTtl: 3600 };
+  const next = clientAuth({ options: shorter }, 'ada', REMOTE.port);
+  const old = { ...first, nonce: next.nonce };
+  expectCode(await refresh(old), 401);
+  expectCode(await refresh(next), 437, next.key);
+  expectCode(await refresh({ ...next, key: old.key }), 401);
+});
+
 test('an older revocation does not replace a later one', async (t) => {
   const { ice, refresh, issue } = fixture(t);
   const identity = issue('ada', NOW);

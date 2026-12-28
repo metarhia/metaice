@@ -63,7 +63,7 @@ test('the server owns its options and leaves the logger alone', () => {
 test('credentials are issued only when the server can accept them', () => {
   const valid = { secret: 'secret', peer: 'ada' };
   assert.throws(() => credentials({ ...valid, secret: '' }), /secret/);
-  for (const credentialTtl of [0, -1, 1.5, NaN, 1e12]) {
+  for (const credentialTtl of [0, -1, 1.5, NaN, 0x100000000, 1e12]) {
     assert.throws(() => credentials({ ...valid, credentialTtl }), /expiry/);
   }
   assert.throws(() => credentials({ ...valid, now: NaN }), /expiry/);

@@ -2,10 +2,14 @@
 
 ## Unreleased
 
+- TURN usernames now include the issued lifetime in seconds as
+  `expiry:peer:ttl`. Update the issuer and relay together and obtain
+  fresh credentials. Relays reject the old format and lifetimes above
+  their configured maximum, even after part of the lifetime has passed.
 - Add `revoke([{ peer, time }])` to `IceServer` and to the result of `start`.
   It refuses the credentials issued to a peer up to that second and closes
   their relays. Later credentials work. A revocation is kept in memory for
-  `credentialTtl`, which must be the value the credentials are issued with.
+  the server's maximum credential lifetime (`credentialTtl`).
 - `credentials` and `iceServers` reject invalid peers when issuing TURN
   credentials. Peers must contain 1 to 128 characters from `A-Z`, `a-z`,
   `0-9`, `_` and `-`.
